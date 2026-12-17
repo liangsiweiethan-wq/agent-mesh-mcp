@@ -32,16 +32,60 @@ function terminateChild(child) {
   killTimer.unref?.();
 }
 
+function terminateChildAndWait(child, timeoutMs = 3000) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let killTimer = null;
+    let waitTimer = null;
+    const finish = (exited) => {
+      if (done) return;
+      done = true;
+      clearTimeout(killTimer);
+      clearTimeout(waitTimer);
+      child.off?.('exit', onExit);
+      child.off?.('close', onExit);
+      child.off?.('error', onExit);
+      resolve(exited);
+    };
+    const onExit = () => finish(true);
+    child.once?.('exit', onExit);
+    child.once?.('close', onExit);
+    child.once?.('error', onExit);
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      finish(true);
+      return;
+    }
+    killTimer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // already exited
+      }
+    }, Math.min(2000, Math.max(200, timeoutMs - 500)));
+    killTimer.unref?.();
+    waitTimer = setTimeout(() => finish(false), timeoutMs);
+    waitTimer.unref?.();
+  });
+}
+
 export function createAgyDesktopAdapter({
   appDataDir = path.join(os.homedir(), '.gemini', 'antigravity'),
   agyBin = 'agy',
   defaultWaitSec = 45,
   maxWaitSec = 120,
+  cancelTimeoutMs = 3000,
+  pollIntervalMs = 1500,
   discoverImpl = discoverAntigravityDesktop,
   rpcImpl = callConversationService,
   spawnImpl = spawn,
 } = {}) {
   const activeCliJobs = new Map();
+  let disposed = false;
 
   function requireDesktop() {
     const server = discoverImpl({ appDataDir });
@@ -52,6 +96,9 @@ export function createAgyDesktopAdapter({
   }
 
   function launchHeadedResume({ session_id, prompt, cwd, model }) {
+    if (disposed) {
+      throw new Error('Antigravity adapter is shutting down.');
+    }
     requireDesktop();
     const existing = activeCliJobs.get(session_id);
     if (existing && existing.status === 'running') {
@@ -110,6 +157,7 @@ export function createAgyDesktopAdapter({
     name: 'agy',
 
     dispose() {
+      disposed = true;
       for (const job of activeCliJobs.values()) {
         if (job.status === 'running') {
           job.status = 'cancelled';
@@ -170,6 +218,7 @@ export function createAgyDesktopAdapter({
     },
 
     async send({ prompt, session_id, cwd, title, model, wait_sec = 0 } = {}) {
+      if (disposed) throw new Error('Antigravity adapter is shutting down.');
       const cleanPrompt = assertValidPrompt(prompt);
       const cleanModel = assertValidOptionalToken(model, 'model');
       const server = requireDesktop();
@@ -213,14 +262,17 @@ export function createAgyDesktopAdapter({
     },
 
     async steer({ session_id, prompt } = {}) {
+      if (disposed) throw new Error('Antigravity adapter is shutting down.');
       const sid = assertValidSessionId(session_id);
       const cleanPrompt = assertValidPrompt(prompt);
       const server = requireDesktop();
       const cliJob = activeCliJobs.get(sid);
       if (cliJob && cliJob.status === 'running') {
         cliJob.status = 'cancelled';
-        terminateChild(cliJob.child);
-        await new Promise((r) => setTimeout(r, 400));
+        const exited = await terminateChildAndWait(cliJob.child, cancelTimeoutMs);
+        if (!exited) {
+          throw new Error(`Previous agy resume process (pid=${cliJob.pid}) did not exit within ${cancelTimeoutMs}ms; refusing concurrent resume.`);
+        }
         const resumed = launchHeadedResume({ session_id: sid, prompt: cleanPrompt });
         return { ...resumed, mode: 'cli_cancel_and_resume', ok: true };
       }
@@ -271,6 +323,9 @@ export function createAgyDesktopAdapter({
       const deadline = Date.now() + sec * 1000;
       const server = requireDesktop();
       while (true) {
+        if (disposed) {
+          return { target: 'agy', session_id: sid, state: 'cancelled', note: 'Antigravity adapter disposed.' };
+        }
         const cliJob = activeCliJobs.get(sid);
         const res = await rpcImpl(server, 'GetConversation', { conversationId: sid });
         const runState = res?.conversation?.state?.runState || 'UNKNOWN';
@@ -278,13 +333,19 @@ export function createAgyDesktopAdapter({
 
         if (!cliRunning && runState !== 'RUN_STATE_RUNNING') {
           const snapshot = await this.read({ session_id: sid, last_n: 4, include_git_stat: false, max_chars: 6000 });
-          return { ...snapshot, state: cliJob?.status === 'failed' ? 'failed' : 'completed' };
+          const state =
+            cliJob?.status === 'cancelled'
+              ? 'cancelled'
+              : cliJob?.status === 'failed'
+                ? 'failed'
+                : 'completed';
+          return { ...snapshot, state };
         }
         if (Date.now() >= deadline) {
           const snapshot = await this.read({ session_id: sid, last_n: 4, include_git_stat: false, max_chars: 6000 });
           return { ...snapshot, state: 'running_timeout' };
         }
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
       }
     },
 

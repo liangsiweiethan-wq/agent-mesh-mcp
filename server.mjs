@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createAgentMeshServer, PACKAGE_VERSION } from './src/server.mjs';
 
 function requireArgValue(argv, idx, flag) {
@@ -62,7 +65,16 @@ Options:
   -h, --help                          Show this help
 `;
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('server.mjs')) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   let opts;
   try {
     opts = parseArgs(process.argv.slice(2));

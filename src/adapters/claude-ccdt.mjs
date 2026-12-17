@@ -89,7 +89,7 @@ export function createClaudeCcdtAdapter({
           id: s.id || s.session_id || s.sessionId || '',
           title: s.title || s.name || s.preview || '(untitled)',
           status: s.state || s.status || (s.running ? 'running' : 'idle'),
-          cwd: s.cwd || s.project_path || s.projectPath || s.path || null,
+          cwd: s.cwd || s.project || s.project_path || s.projectPath || s.path || null,
           updated_at: s.updated_at || s.updatedAt || s.last_active_at || null,
         }))
         .filter((s) => s.id)
@@ -114,12 +114,12 @@ export function createClaudeCcdtAdapter({
       const n = clampInt(last_n, 8, 1, 30);
       const cap = clampInt(max_chars, 8000, 500, 20000);
       const [statusRes, logsRes] = await Promise.all([
-        runCcdt(['status', sid, '--json'], { timeoutMs: Math.min(rpcTimeoutMs, 15000), allowExitCodes: [0, 2] }),
-        runCcdt(['logs', sid, '--last', String(n), '--json'], { timeoutMs: Math.min(rpcTimeoutMs, 15000), allowExitCodes: [0, 2] }),
+        runCcdt(['status', '--json', '--', sid], { timeoutMs: Math.min(rpcTimeoutMs, 15000), allowExitCodes: [0, 2] }),
+        runCcdt(['logs', '--last', String(n), '--json', '--', sid], { timeoutMs: Math.min(rpcTimeoutMs, 15000), allowExitCodes: [0, 2] }),
       ]);
       const statusObj = parseJsonLoose(statusRes.stdout) || { raw: statusRes.stdout.trim() };
       const logsObj = parseJsonLoose(logsRes.stdout) || { raw: logsRes.stdout.trim() };
-      const sessionCwd = statusObj?.cwd || statusObj?.project_path || statusObj?.projectPath || null;
+      const sessionCwd = statusObj?.cwd || statusObj?.project || statusObj?.project_path || statusObj?.projectPath || null;
       const gitStat = include_git_stat && sessionCwd ? await getGitDiffStat(sessionCwd) : null;
 
       return {
@@ -138,14 +138,15 @@ export function createClaudeCcdtAdapter({
       const cleanModel = assertValidOptionalToken(model, 'model');
       const cleanEffort = assertValidOptionalToken(effort, 'effort');
 
-      const args = ['-p', cleanPrompt, '--bg', '--output-format', 'json'];
-      if (sid) args.push('-r', sid);
+      const args = ['-p', '--bg', '--output-format', 'json'];
+      if (sid) args.push('--session', sid);
       if (title && !sid) {
         const cleanTitle = String(title).replace(/[\r\n\x00]/g, ' ').trim().slice(0, 120);
-        if (cleanTitle) args.push('--title', cleanTitle);
+        if (cleanTitle) args.push(`--title=${cleanTitle}`);
       }
       if (cleanModel) args.push('--model', cleanModel);
       if (cleanEffort) args.push('--effort', cleanEffort);
+      args.push('--', cleanPrompt);
 
       const res = await runCcdt(args, { cwd, timeoutMs: Math.max(rpcTimeoutMs, 30000), allowExitCodes: [0, 2] });
       const parsed = parseJsonLoose(res.stdout) || {};
@@ -169,7 +170,7 @@ export function createClaudeCcdtAdapter({
     async steer({ session_id, prompt } = {}) {
       const sid = assertValidSessionId(session_id);
       const cleanPrompt = assertValidPrompt(prompt);
-      const res = await runCcdt(['tell', sid, cleanPrompt], { timeoutMs: rpcTimeoutMs, allowExitCodes: [0, 2] });
+      const res = await runCcdt(['tell', '--json', '--', sid, cleanPrompt], { timeoutMs: rpcTimeoutMs, allowExitCodes: [0, 2] });
       return {
         target: 'claude',
         ...(serverName ? { server: serverName } : {}),
@@ -182,12 +183,15 @@ export function createClaudeCcdtAdapter({
 
     async interrupt({ session_id } = {}) {
       const sid = assertValidSessionId(session_id);
-      const res = await runCcdt(['stop', sid], { timeoutMs: Math.min(rpcTimeoutMs, 15000), allowExitCodes: [0, 4] });
+      const res = await runCcdt(['stop', '--json', '--', sid], { timeoutMs: Math.min(rpcTimeoutMs, 15000), allowExitCodes: [0, 4] });
+      const parsed = parseJsonLoose(res.stdout);
+      const stopped = Boolean(parsed?.stopped);
       return {
         target: 'claude',
         ...(serverName ? { server: serverName } : {}),
-        session_id: sid,
-        interrupted: true,
+        session_id: parsed?.session_id || sid,
+        interrupted: stopped,
+        ...(!stopped ? { note: scrubText(res.stderr.trim() || 'Session was not running.', { maxChars: 1000 }) } : {}),
         output: scrubText(res.stdout.trim() || res.stderr.trim(), { maxChars: 1000 }),
       };
     },
@@ -195,7 +199,7 @@ export function createClaudeCcdtAdapter({
     async wait({ session_id, timeout_sec = defaultWaitSec } = {}) {
       const sid = assertValidSessionId(session_id);
       const sec = clampInt(timeout_sec, defaultWaitSec, 5, maxWaitSec);
-      const res = await runCcdt(['wait', sid, '--timeout', String(sec), '--output-format', 'json'], {
+      const res = await runCcdt(['wait', '--timeout', String(sec), '--output-format', 'json', '--', sid], {
         timeoutMs: (sec + 15) * 1000,
         allowExitCodes: [0, 2, 4, 6],
       });
@@ -218,23 +222,23 @@ export function createClaudeCcdtAdapter({
       const sid = assertValidSessionId(session_id);
       let args;
       if (action === 'approve') {
-        args = ['approve', sid, '--bg'];
+        args = ['approve', '--bg'];
         if (mode !== undefined) {
           if (!VALID_APPROVE_MODES.has(mode)) {
             throw new Error(`Invalid approve mode "${mode}". Expected one of: auto, acceptEdits, default.`);
           }
           args.push('--mode', mode);
         }
+        args.push('--', sid);
       } else if (action === 'deny') {
-        args = ['deny', sid];
+        args = ['deny', '--bg', '--', sid];
         if (reason) args.push(assertValidPrompt(reason, 'reason'));
-        args.push('--bg');
       } else if (action === 'answer') {
         const list = Array.isArray(answers) && answers.length > 0 ? answers : reason ? [reason] : [];
         if (list.length === 0) {
           throw new Error('action="answer" requires non-empty "answers" array or "reason".');
         }
-        args = ['answer', sid, ...list.map((item, idx) => assertValidPrompt(item, `answers[${idx}]`)), '--bg'];
+        args = ['answer', '--bg', '--', sid, ...list.map((item, idx) => assertValidPrompt(item, `answers[${idx}]`))];
       } else {
         throw new Error(`Unsupported action "${action}".`);
       }

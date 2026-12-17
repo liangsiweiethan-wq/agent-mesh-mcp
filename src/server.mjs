@@ -9,6 +9,7 @@ import {
   assertValidOptionalToken,
   assertValidSessionId,
   checkAndTagHop,
+  clampInt,
   scrubDeep,
 } from './guards.mjs';
 import { buildToolsSchema } from './tools-schema.mjs';
@@ -32,17 +33,30 @@ function assertAllowedKeys(toolDef, args) {
   }
 }
 
+function isValidJsonRpcId(id) {
+  if (id === null) return true;
+  if (typeof id === 'string') return true;
+  if (typeof id === 'number' && Number.isFinite(id)) return true;
+  return false;
+}
+
 export function createAgentMeshServer(options = {}) {
   const {
     adapters = null,
     stdin = process.stdin,
     stdout = process.stdout,
     configPath = '',
+    defaultConfigPath,
     env = process.env,
     ...overrides
   } = options;
 
-  const cfg = loadConfig({ configPath, overrides, env });
+  const cfg = loadConfig({
+    configPath,
+    ...(defaultConfigPath !== undefined ? { defaultConfigPath } : {}),
+    overrides,
+    env,
+  });
   const normCaller = cfg.caller;
   const scrubOpts = {
     forClaude: normCaller === 'claude',
@@ -101,15 +115,47 @@ export function createAgentMeshServer(options = {}) {
       const sid = args.session_id !== undefined ? assertValidSessionId(args.session_id) : undefined;
       const idemKey = assertValidOptionalToken(args.idempotency_key, 'idempotency_key');
       const { taggedPrompt, hop } = checkAndTagHop(args.prompt, normCaller, cfg.maxHops);
-      result = await deliveryStore.executeWithIdempotency({
+      const waitSec = clampInt(args.wait_sec, 0, 0, cfg.maxWaitSec);
+
+      // Dispatch strictly under lock & idempotency cache with wait_sec=0 so wait never blocks interrupt/steer.
+      const dispatched = await deliveryStore.executeWithIdempotency({
         scopeKey: `send:${target}:${sid || 'new'}`,
         idempotencyKey: idemKey,
         lockKey: `${target}:${sid || 'create'}`,
         fn: async () => {
-          const out = await adapter.send({ ...args, ...(sid ? { session_id: sid } : {}), prompt: taggedPrompt });
+          const out = await adapter.send({
+            ...args,
+            ...(sid ? { session_id: sid } : {}),
+            prompt: taggedPrompt,
+            wait_sec: 0,
+          });
           return { ...out, caller: normCaller, hop };
         },
       });
+
+      if (waitSec > 0 && dispatched.session_id && dispatched.state !== 'awaiting_approval') {
+        try {
+          const waited = await adapter.wait({
+            session_id: dispatched.session_id,
+            timeout_sec: waitSec,
+            ...(dispatched.turn_id ? { expected_turn_id: dispatched.turn_id } : {}),
+          });
+          result = {
+            ...waited,
+            caller: dispatched.caller,
+            hop: dispatched.hop,
+            delivery_id: dispatched.delivery_id,
+            ...(dispatched.deduplicated ? { deduplicated: true } : {}),
+          };
+        } catch (waitErr) {
+          result = {
+            ...dispatched,
+            wait_error: waitErr instanceof Error ? waitErr.message : String(waitErr),
+          };
+        }
+      } else {
+        result = dispatched;
+      }
     } else if (name === 'agent_steer') {
       const sid = assertValidSessionId(args.session_id);
       const idemKey = assertValidOptionalToken(args.idempotency_key, 'idempotency_key');
@@ -124,15 +170,34 @@ export function createAgentMeshServer(options = {}) {
         },
       });
     } else if (name === 'agent_interrupt') {
+      // Interrupt intentionally bypasses the per-session write queue so emergency stops never block behind sends.
       const sid = assertValidSessionId(args.session_id);
-      result = await deliveryStore.runSerialized(`${target}:${sid}`, () => adapter.interrupt({ ...args, session_id: sid }));
+      result = await adapter.interrupt({ ...args, session_id: sid });
     } else if (name === 'agent_wait') {
       const sid = assertValidSessionId(args.session_id);
       result = await adapter.wait({ ...args, session_id: sid });
     } else if (name === 'agent_answer') {
       const sid = assertValidSessionId(args.session_id);
       if (!args.action) throw new Error('agent_answer requires "action".');
-      result = await deliveryStore.runSerialized(`${target}:${sid}`, () => adapter.answer({ ...args, session_id: sid }));
+      let answerArgs = { ...args, session_id: sid };
+      if (target !== 'claude') {
+        const rawText =
+          args.action === 'approve'
+            ? args.reason || 'Approved. Please proceed.'
+            : args.action === 'deny'
+              ? args.reason || 'Denied. Please stop and revise the plan.'
+              : Array.isArray(args.answers) && args.answers.length > 0
+                ? args.answers.join('\n')
+                : args.reason || '';
+        const { taggedPrompt, hop } = checkAndTagHop(rawText, normCaller, cfg.maxHops);
+        answerArgs = { ...answerArgs, reason: taggedPrompt, answers: [taggedPrompt] };
+        result = await deliveryStore.runSerialized(`${target}:${sid}`, async () => {
+          const out = await adapter.answer(answerArgs);
+          return { ...out, caller: normCaller, hop };
+        });
+      } else {
+        result = await deliveryStore.runSerialized(`${target}:${sid}`, () => adapter.answer(answerArgs));
+      }
     }
 
     return scrubDeep(result, scrubOpts);
@@ -142,13 +207,17 @@ export function createAgentMeshServer(options = {}) {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
     }
-    const isNotification = msg.id === undefined;
-    const method = msg.method;
-    if (typeof method !== 'string') {
-      return isNotification ? null : { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Invalid Request' } };
+    const hasId = Object.hasOwn(msg, 'id') && msg.id !== undefined;
+    if (hasId && !isValidJsonRpcId(msg.id)) {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: id must be string, number, or null' } };
     }
-    if (isNotification) return null;
+    const respId = hasId ? msg.id : null;
+    if (msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' || !msg.method) {
+      return { jsonrpc: '2.0', id: respId, error: { code: -32600, message: 'Invalid Request' } };
+    }
+    if (!hasId) return null;
 
+    const method = msg.method;
     if (method === 'initialize') {
       const reqVer = msg.params?.protocolVersion;
       const protocolVersion = PROTOCOLS.includes(reqVer) ? reqVer : PROTOCOLS[0];
@@ -202,22 +271,29 @@ export function createAgentMeshServer(options = {}) {
   function start() {
     const rl = readline.createInterface({ input: stdin, crlfDelay: Infinity });
     const inflight = new Set();
-    let closed = false;
+    let accepting = true;
+    let aborted = false;
     let resolveClose;
     const closePromise = new Promise((resolve) => {
       resolveClose = resolve;
     });
 
-    const shutdown = () => {
-      if (closed) return;
-      closed = true;
+    const finalize = ({ immediate = false } = {}) => {
+      if (!accepting && (!immediate || aborted)) return;
+      accepting = false;
       rl.close();
-      disposeAdapters();
-      Promise.allSettled([...inflight]).finally(() => resolveClose());
+      if (immediate) {
+        aborted = true;
+        disposeAdapters();
+      }
+      Promise.allSettled([...inflight]).finally(() => {
+        disposeAdapters();
+        resolveClose();
+      });
     };
 
     rl.on('line', (line) => {
-      if (closed) return;
+      if (!accepting) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let msg;
@@ -229,10 +305,10 @@ export function createAgentMeshServer(options = {}) {
       }
       const p = handleRequest(msg)
         .then((resp) => {
-          if (resp && !closed) stdout.write(`${JSON.stringify(resp)}\n`);
+          if (resp && !aborted) stdout.write(`${JSON.stringify(resp)}\n`);
         })
         .catch((err) => {
-          if (msg?.id !== undefined && !closed) {
+          if (msg && Object.hasOwn(msg, 'id') && msg.id !== undefined && isValidJsonRpcId(msg.id) && !aborted) {
             const safeMsg = scrubDeep(err instanceof Error ? err.message : String(err), scrubOpts);
             stdout.write(
               `${JSON.stringify({
@@ -247,8 +323,8 @@ export function createAgentMeshServer(options = {}) {
       inflight.add(p);
     });
 
-    rl.on('close', () => shutdown());
-    return { shutdown, closePromise };
+    rl.on('close', () => finalize({ immediate: false }));
+    return { shutdown: () => finalize({ immediate: true }), closePromise };
   }
 
   return { handleRequest, handleToolCall, start, disposeAdapters, tools, caller: normCaller, config: cfg };

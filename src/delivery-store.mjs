@@ -23,9 +23,10 @@ export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = 
       () => fn(),
       () => fn(),
     );
-    const tail = next.finally(() => {
+    const cleanup = () => {
       if (queues.get(lockKey) === tail) queues.delete(lockKey);
-    });
+    };
+    const tail = next.then(cleanup, cleanup);
     queues.set(lockKey, tail);
     return next;
   }
@@ -62,9 +63,10 @@ export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = 
 
     if (deliveryId) {
       inflight.set(deliveryId, runPromise);
-      runPromise.finally(() => {
+      const clearInflight = () => {
         if (inflight.get(deliveryId) === runPromise) inflight.delete(deliveryId);
-      });
+      };
+      runPromise.then(clearInflight, clearInflight);
     }
 
     return await runPromise;

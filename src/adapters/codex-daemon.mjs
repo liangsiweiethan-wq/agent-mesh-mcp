@@ -27,6 +27,7 @@ export function createCodexDaemonAdapter({
   defaultWaitSec = 45,
   maxWaitSec = 120,
   rpcTimeoutMs = 20000,
+  pollIntervalMs = 1500,
   rpcSessionImpl = withCodexRpcSession,
 } = {}) {
   const resolvedBin = resolveCodexBin(codexBin);
@@ -124,7 +125,11 @@ export function createCodexDaemonAdapter({
 
       const waitSec = clampInt(wait_sec, 0, 0, maxWaitSec);
       if (waitSec > 0 && dispatch.session_id) {
-        return await this.wait({ session_id: dispatch.session_id, timeout_sec: waitSec });
+        return await this.wait({
+          session_id: dispatch.session_id,
+          timeout_sec: waitSec,
+          ...(dispatch.turn_id ? { expected_turn_id: dispatch.turn_id } : {}),
+        });
       }
       return dispatch;
     },
@@ -162,6 +167,12 @@ export function createCodexDaemonAdapter({
           };
         }
 
+        if (thread?.status?.type === 'active') {
+          throw new Error(
+            `Codex thread ${sid} is active, but no inProgress turn_id was found in recent turns; refusing to start a concurrent turn.`,
+          );
+        }
+
         const startRes = await request('turn/start', {
           threadId: sid,
           input: [{ type: 'text', text: cleanPrompt }],
@@ -195,27 +206,40 @@ export function createCodexDaemonAdapter({
       });
     },
 
-    async wait({ session_id, timeout_sec = defaultWaitSec } = {}) {
+    async wait({ session_id, timeout_sec = defaultWaitSec, expected_turn_id } = {}) {
       const sid = assertValidSessionId(session_id);
+      const expectedTurnId = assertValidOptionalToken(expected_turn_id, 'expected_turn_id');
       const sec = clampInt(timeout_sec, defaultWaitSec, 5, maxWaitSec);
       const deadline = Date.now() + sec * 1000;
       let latest = null;
       while (true) {
-        latest = await this.read({ session_id: sid, last_n: 3, include_git_stat: false, max_chars: 6000 });
-        const lastTurn = latest.recent_turns?.[latest.recent_turns.length - 1];
+        latest = await this.read({ session_id: sid, last_n: 5, include_git_stat: false, max_chars: 6000 });
+        const turns = Array.isArray(latest.recent_turns) ? latest.recent_turns : [];
         const waitingInput =
           Array.isArray(latest.active_flags) &&
           (latest.active_flags.includes('waitingOnApproval') || latest.active_flags.includes('waitingOnUserInput'));
-        if (waitingInput || !latest.active_turn_id || (lastTurn && lastTurn.status !== 'inProgress')) {
-          return {
-            ...latest,
-            state: waitingInput ? 'awaiting_input' : lastTurn?.status || latest.status,
-          };
+
+        if (expectedTurnId) {
+          const matchedTurn = turns.find((t) => t?.id === expectedTurnId);
+          if (waitingInput) {
+            return { ...latest, state: 'awaiting_input' };
+          }
+          if (matchedTurn && matchedTurn.status !== 'inProgress') {
+            return { ...latest, state: matchedTurn.status || latest.status };
+          }
+        } else {
+          const lastTurn = turns[turns.length - 1];
+          if (waitingInput || !latest.active_turn_id || (lastTurn && lastTurn.status !== 'inProgress')) {
+            return {
+              ...latest,
+              state: waitingInput ? 'awaiting_input' : lastTurn?.status || latest.status,
+            };
+          }
         }
         if (Date.now() >= deadline) {
           return { ...latest, state: 'running_timeout' };
         }
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
       }
     },
 

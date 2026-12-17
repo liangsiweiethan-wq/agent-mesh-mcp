@@ -1,30 +1,36 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { createAgyDesktopAdapter, discoverAntigravityDesktop } from '../src/adapters/agy-desktop.mjs';
+import { callConversationService, createAgyDesktopAdapter, discoverAntigravityDesktop } from '../src/adapters/agy-desktop.mjs';
 import { lookupConversationWorkspace, readRecentTranscriptSteps, resolveProjectIdForCwd } from '../src/adapters/agy-store.mjs';
 import { createClaudeCcdtAdapter } from '../src/adapters/claude-ccdt.mjs';
 import { createCodexDaemonAdapter } from '../src/adapters/codex-daemon.mjs';
 
-test('claude ccdt adapter omits --server when empty and handles all 7 operations', async () => {
+test('claude ccdt adapter reads project field, isolates args with --, and parses stop json', async () => {
   const calls = [];
+  let stopRunning = true;
   const adapter = createClaudeCcdtAdapter({
     defaultServer: '',
     execFileImpl: async (_bin, args) => {
       calls.push(args);
       if (args[0] === 'sessions') {
-        return { stdout: JSON.stringify([{ id: 'sess-1', title: 'Review', state: 'running', cwd: '/tmp/proj' }]), stderr: '' };
+        return { stdout: JSON.stringify([{ session_id: 'sess-1', title: 'Review', state: 'running', project: '/tmp/proj' }]), stderr: '' };
       }
       if (args[0] === '-p') {
         return { stdout: JSON.stringify({ session_id: 'sess-1', state: 'running' }), stderr: '' };
       }
-      if (args[0] === 'tell') return { stdout: 'injected', stderr: '' };
-      if (args[0] === 'stop') return { stdout: 'stopped', stderr: '' };
+      if (args[0] === 'tell') return { stdout: JSON.stringify({ session_id: 'sess-1', sent: true }), stderr: '' };
+      if (args[0] === 'stop') {
+        return stopRunning
+          ? { stdout: JSON.stringify({ session_id: 'sess-1', stopped: true }), stderr: '' }
+          : { stdout: '', stderr: 'notRunning' };
+      }
       if (args[0] === 'wait') {
         throw Object.assign(new Error('awaiting'), {
           code: 2,
@@ -32,21 +38,26 @@ test('claude ccdt adapter omits --server when empty and handles all 7 operations
           stderr: '',
         });
       }
-      if (args[0] === 'approve') return { stdout: 'approved', stderr: '' };
+      if (args[0] === 'approve' || args[0] === 'deny' || args[0] === 'answer') return { stdout: 'ok', stderr: '' };
       return { stdout: '{}', stderr: '' };
     },
   });
 
-  const listed = await adapter.list({});
+  const listed = await adapter.list({ cwd: '/tmp/proj' });
   assert.equal(listed.count, 1);
+  assert.equal(listed.sessions[0].cwd, '/tmp/proj');
   assert.equal(listed.server, undefined);
-  assert.equal(calls[0][0], 'sessions');
 
-  const sent = await adapter.send({ prompt: 'check diff' });
+  const sent = await adapter.send({ prompt: '--server evil', title: '-dash-title' });
   assert.equal(sent.session_id, 'sess-1');
+  const sendCall = calls.find((c) => c[0] === '-p');
+  assert.ok(sendCall.includes('--title=-dash-title'));
+  assert.equal(sendCall[sendCall.length - 2], '--');
+  assert.equal(sendCall[sendCall.length - 1], '--server evil');
 
-  const steered = await adapter.steer({ session_id: 'sess-1', prompt: 'focus on auth' });
+  const steered = await adapter.steer({ session_id: 'sess-1', prompt: '--help' });
   assert.equal(steered.mode, 'ccdt_tell');
+  assert.deepEqual(calls.find((c) => c[0] === 'tell'), ['tell', '--json', '--', 'sess-1', '--help']);
 
   const waited = await adapter.wait({ session_id: 'sess-1', timeout_sec: 10 });
   assert.equal(waited.state, 'awaiting_approval');
@@ -54,9 +65,20 @@ test('claude ccdt adapter omits --server when empty and handles all 7 operations
 
   const ans = await adapter.answer({ session_id: 'sess-1', action: 'approve', mode: 'acceptEdits' });
   assert.equal(ans.ok, true);
+  assert.deepEqual(calls.find((c) => c[0] === 'approve'), ['approve', '--bg', '--mode', 'acceptEdits', '--', 'sess-1']);
+
+  await adapter.answer({ session_id: 'sess-1', action: 'deny', reason: '--server other' });
+  assert.deepEqual(calls.find((c) => c[0] === 'deny'), ['deny', '--bg', '--', 'sess-1', '--server other']);
+
+  await adapter.answer({ session_id: 'sess-1', action: 'answer', answers: ['--help', '--server=other'] });
+  assert.deepEqual(calls.find((c) => c[0] === 'answer'), ['answer', '--bg', '--', 'sess-1', '--help', '--server=other']);
 
   const stopped = await adapter.interrupt({ session_id: 'sess-1' });
   assert.equal(stopped.interrupted, true);
+
+  stopRunning = false;
+  const idleStop = await adapter.interrupt({ session_id: 'sess-1' });
+  assert.equal(idleStop.interrupted, false);
 });
 
 test('codex daemon adapter uses turn/steer when inProgress and falls back to turn/start when idle', async () => {
@@ -99,6 +121,37 @@ test('codex daemon adapter uses turn/steer when inProgress and falls back to tur
   const idleSteer = await adapter.steer({ session_id: 'th-1', prompt: 'next step' });
   assert.equal(idleSteer.mode, 'turn_start_idle');
   assert.equal(idleSteer.turn_id, 'turn-100');
+});
+
+test('codex daemon refuses turn/start on active thread without turn_id and waits for expected_turn_id', async () => {
+  let polls = 0;
+  const adapter = createCodexDaemonAdapter({
+    pollIntervalMs: 10,
+    rpcSessionImpl: async (_opts, fn) =>
+      fn({
+        request: async (method) => {
+          if (method === 'thread/read') return { thread: { id: 'th-2', status: { type: 'active' } } };
+          if (method === 'thread/turns/list') {
+            polls += 1;
+            if (polls === 1) return { data: [] };
+            if (polls === 2) return { data: [{ id: 'turn-old', status: 'completed', items: [] }] };
+            return {
+              data: [
+                { id: 'turn-new', status: 'completed', items: [{ type: 'agentMessage', text: 'fresh' }] },
+                { id: 'turn-old', status: 'completed', items: [] },
+              ],
+            };
+          }
+          if (method === 'turn/start') throw new Error('must not call turn/start');
+          return {};
+        },
+      }),
+  });
+
+  await assert.rejects(() => adapter.steer({ session_id: 'th-2', prompt: 'steer' }), /refusing to start a concurrent turn/);
+  const waited = await adapter.wait({ session_id: 'th-2', timeout_sec: 5, expected_turn_id: 'turn-new' });
+  assert.equal(waited.state, 'completed');
+  assert.ok(polls >= 3, 'Expected wait to keep polling until expected_turn_id appeared');
 });
 
 test('agy-store resolves projectId via read-only sqlite and blocks symlinked transcript escape', () => {
@@ -164,44 +217,96 @@ test('agy-store resolves projectId via read-only sqlite and blocks symlinked tra
   }
 });
 
-test('agy desktop adapter reports UI mid-turn boundary and disposes tracked CLI children', async () => {
-  const killedSignals = [];
-  const fakeChild = Object.assign(new EventEmitter(), {
-    pid: 99999,
-    killed: false,
-    stdout: new EventEmitter(),
-    stderr: new EventEmitter(),
-    kill(sig) {
-      killedSignals.push(sig);
-      this.killed = true;
-    },
+test('agy desktop enforces post-dispose spawn block, steer exit-wait, cancelled wait state, and pre-truncation CSRF redaction', async () => {
+  const csrf = 'SUPER_SECRET_CSRF_TOKEN_987654321';
+  const errServer = http.createServer((_req, res) => {
+    res.writeHead(500, { 'Content-Type': 'text/plain' });
+    res.end(`${'x'.repeat(188)}${csrf}tail`);
   });
+  await new Promise((r) => errServer.listen(0, '127.0.0.1', r));
+  try {
+    const { port } = errServer.address();
+    await assert.rejects(
+      () => callConversationService({ hostname: '127.0.0.1', port, csrfToken: csrf }, 'GetConversation', {}),
+      (err) => {
+        assert.doesNotMatch(err.message, /SUPER_SECRET/);
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+  } finally {
+    errServer.close();
+  }
+
+  const spawned = [];
+  let allowExit = true;
+  const makeChild = (pid) => {
+    const child = Object.assign(new EventEmitter(), {
+      pid,
+      killed: false,
+      exitCode: null,
+      signalCode: null,
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      kill(sig) {
+        this.killed = true;
+        this.lastSig = sig;
+        if (allowExit) {
+          setTimeout(() => {
+            this.signalCode = sig;
+            this.emit('exit', null, sig);
+          }, 25);
+        }
+      },
+    });
+    spawned.push(child);
+    return child;
+  };
 
   const adapter = createAgyDesktopAdapter({
+    cancelTimeoutMs: 120,
+    pollIntervalMs: 10,
     discoverImpl: () => ({ hostname: '127.0.0.1', port: 44444, csrfToken: 'tok-secret' }),
-    spawnImpl: () => fakeChild,
+    spawnImpl: () => makeChild(1000 + spawned.length),
     rpcImpl: async (_srv, method, body) => {
       if (method === 'GetConversation') {
         return {
           conversation: {
             id: body.conversationId,
-            state: { runState: body.conversationId === 'conv-idle' ? 'RUN_STATE_IDLE' : 'RUN_STATE_RUNNING' },
+            state: { runState: body.conversationId === 'conv-busy' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE' },
           },
         };
-      }
-      if (method === 'CreateConversation') {
-        return { conversation: { id: 'conv-new', state: { runState: 'RUN_STATE_RUNNING' } } };
       }
       return { conversations: [] };
     },
   });
 
-  const steered = await adapter.steer({ session_id: 'conv-busy', prompt: 'stop and change' });
-  assert.equal(steered.ok, false);
-  assert.equal(steered.mode, 'desktop_running_no_midturn_steer');
+  const busySteer = await adapter.steer({ session_id: 'conv-busy', prompt: 'stop and change' });
+  assert.equal(busySteer.ok, false);
+  assert.equal(busySteer.mode, 'desktop_running_no_midturn_steer');
 
-  const resumed = await adapter.send({ session_id: 'conv-idle', prompt: 'follow up' });
-  assert.equal(resumed.mode, 'headed_cli_resume');
+  await adapter.send({ session_id: 'conv-idle', prompt: 'run 1' });
+  assert.equal(spawned.length, 1);
+
+  // Steer waits for old child exit before spawning replacement
+  const steered = await adapter.steer({ session_id: 'conv-idle', prompt: 'run 2' });
+  assert.equal(steered.mode, 'cli_cancel_and_resume');
+  assert.equal(spawned.length, 2);
+  assert.equal(spawned[0].signalCode, 'SIGTERM');
+
+  // Interrupt + wait preserves cancelled state
+  await adapter.interrupt({ session_id: 'conv-idle' });
+  await new Promise((r) => setTimeout(r, 40));
+  const waited = await adapter.wait({ session_id: 'conv-idle', timeout_sec: 5 });
+  assert.equal(waited.state, 'cancelled');
+
+  // Stuck child refusal on steer
+  allowExit = false;
+  await adapter.send({ session_id: 'conv-stuck', prompt: 'stuck run' });
+  await assert.rejects(() => adapter.steer({ session_id: 'conv-stuck', prompt: 'replace' }), /refusing concurrent resume/);
+
+  // Post-dispose refuses to spawn new processes
   adapter.dispose();
-  assert.deepEqual(killedSignals, ['SIGTERM']);
+  assert.equal(spawned[2].lastSig, 'SIGTERM');
+  await assert.rejects(() => adapter.send({ session_id: 'conv-idle', prompt: 'late' }), /shutting down/);
 });

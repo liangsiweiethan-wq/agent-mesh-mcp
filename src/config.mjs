@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { clampInt, VALID_CALLERS } from './guards.mjs';
 
 export const PACKAGE_VERSION = '0.2.0';
+const DEFAULT_SIBLING_CONFIG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'config.json');
 
 export const DEFAULT_CONFIG = Object.freeze({
   caller: 'manual',
@@ -77,23 +79,30 @@ export function resolveExecutable(configured, fallbackSubpath, home = os.homedir
   return expanded || path.join(home, fallbackSubpath);
 }
 
+function readJsonConfigFile(filePath) {
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Config file must contain a JSON object: ${filePath}`);
+  }
+  return parsed;
+}
+
 export function loadConfig({
   configPath = '',
+  defaultConfigPath = DEFAULT_SIBLING_CONFIG,
   overrides = {},
   env = process.env,
   home = os.homedir(),
 } = {}) {
-  const resolvedCfgPath = expandHomePath(configPath || env.AGENT_MESH_CONFIG || '', home);
+  const explicitCfgPath = expandHomePath(configPath || env.AGENT_MESH_CONFIG || '', home);
   let fileCfg = {};
-  if (resolvedCfgPath) {
-    if (!fs.existsSync(resolvedCfgPath)) {
-      throw new Error(`Config file not found: ${resolvedCfgPath}`);
+  if (explicitCfgPath) {
+    if (!fs.existsSync(explicitCfgPath)) {
+      throw new Error(`Config file not found: ${explicitCfgPath}`);
     }
-    const parsed = JSON.parse(fs.readFileSync(resolvedCfgPath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error(`Config file must contain a JSON object: ${resolvedCfgPath}`);
-    }
-    fileCfg = parsed;
+    fileCfg = readJsonConfigFile(explicitCfgPath);
+  } else if (defaultConfigPath && fs.existsSync(defaultConfigPath)) {
+    fileCfg = readJsonConfigFile(defaultConfigPath);
   }
 
   const envCfg = {};

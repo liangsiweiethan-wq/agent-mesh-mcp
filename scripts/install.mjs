@@ -17,7 +17,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, parse, resolve } from 'node:path';
+import { basename, dirname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
@@ -37,9 +37,27 @@ const lstatOrNull = (p) => {
 
 const normCmp = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
 
+function resolveCanonical(p) {
+  const abs = resolve(p);
+  const suffix = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = realpathSync(cur);
+      return suffix.length ? join(real, ...suffix.reverse()) : real;
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') throw err;
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      suffix.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 function pathsOverlap(a, b) {
-  const na = normCmp(a);
-  const nb = normCmp(b);
+  const na = normCmp(resolveCanonical(a));
+  const nb = normCmp(resolveCanonical(b));
   const sep = process.platform === 'win32' ? '\\' : '/';
   const pa = na.endsWith(sep) ? na : na + sep;
   const pb = nb.endsWith(sep) ? nb : nb + sep;
@@ -80,7 +98,13 @@ function assertSafeTargetDir(targetDir, repoRoot) {
   if (normTarget === normCmp(root) || normCmp(dirname(resolved)) === normCmp(root)) {
     throw new Error(`Refusing root or top-level path: "${resolved}"`);
   }
-  if (normTarget === normCmp(homedir()) || normTarget === normCmp(tmpdir())) {
+  const canonTarget = normCmp(resolveCanonical(resolved));
+  if (
+    normTarget === normCmp(homedir()) ||
+    normTarget === normCmp(tmpdir()) ||
+    canonTarget === normCmp(resolveCanonical(homedir())) ||
+    canonTarget === normCmp(resolveCanonical(tmpdir()))
+  ) {
     throw new Error(`Refusing home/tmp root: "${resolved}"`);
   }
   if (pathsOverlap(resolved, repoRoot)) {
@@ -148,10 +172,25 @@ function copyEntryStrict(srcPath, destPath, label) {
   }
 }
 
+function validatePayloadTree(srcPath, label) {
+  const st = lstatSync(srcPath);
+  if (st.isSymbolicLink()) throw new Error(`Refusing symlink in payload: "${label}"`);
+  if (st.isDirectory()) {
+    for (const name of readdirSync(srcPath)) {
+      if (name === '.DS_Store') continue;
+      if (FORBIDDEN_NESTED_DIRS.has(name)) throw new Error(`Refusing non-runtime directory: "${label}/${name}"`);
+      validatePayloadTree(join(srcPath, name), `${label}/${name}`);
+    }
+    return;
+  }
+  if (!st.isFile()) throw new Error(`Unsupported file type in payload: "${label}"`);
+}
+
 function preflightRuntimeEntries(repoRoot, targetDir, entries) {
   for (const entry of entries) {
-    const srcStat = lstatSync(join(repoRoot, entry));
-    if (srcStat.isSymbolicLink()) throw new Error(`Refusing symlink in payload: "${entry}"`);
+    const srcPath = join(repoRoot, entry);
+    validatePayloadTree(srcPath, entry);
+    const srcStat = lstatSync(srcPath);
     const destPath = join(targetDir, entry);
     const destStat = lstatOrNull(destPath);
     if (!destStat) continue;

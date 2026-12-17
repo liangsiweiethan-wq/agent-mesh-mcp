@@ -136,11 +136,23 @@ export async function withCodexRpcSession({ wsUrl, sockPath, timeoutMs = 20000 }
       }, reqTimeoutMs);
       timer.unref?.();
       pending.set(id, { resolve, reject, timer });
-      ws.sendText(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      try {
+        ws.sendText(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(err);
+      }
     });
 
   const notify = (method, params = {}) => {
-    if (!closed) ws.sendText(JSON.stringify({ jsonrpc: '2.0', method, params }));
+    if (!closed) {
+      try {
+        ws.sendText(JSON.stringify({ jsonrpc: '2.0', method, params }));
+      } catch {
+        // ignore notify on closing socket
+      }
+    }
   };
 
   try {

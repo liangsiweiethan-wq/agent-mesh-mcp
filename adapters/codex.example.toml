@@ -1,7 +1,7 @@
 [mcp_servers.agent_mesh]
 command = "node"
 args = [
-  "~/.local/share/agent-mesh-mcp/server.mjs",
+  "/ABSOLUTE/PATH/TO/agent-mesh-mcp/server.mjs",
   "--caller",
   "codex"
 ]

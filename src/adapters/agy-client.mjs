@@ -111,7 +111,8 @@ export function callConversationService(server, method, body = {}, { timeoutMs =
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           if ((res.statusCode || 0) < 200 || (res.statusCode || 0) >= 300) {
-            finish(new Error(`ConversationService.${method} HTTP ${res.statusCode}: ${text.slice(0, 200)}`));
+            const safeBody = text.split(server.csrfToken).join('[REDACTED]').slice(0, 200);
+            finish(new Error(`ConversationService.${method} HTTP ${res.statusCode}: ${safeBody}`));
             return;
           }
           try {

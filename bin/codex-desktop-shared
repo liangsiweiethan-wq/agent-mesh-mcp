@@ -5,8 +5,15 @@ set -eu
 
 CODEX_BUNDLED="${CODEX_BUNDLED_BIN:-/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex}"
 PORT="${CODEX_SHARED_PORT:-4591}"
+case "$PORT" in
+  ''|*[!0-9]*)
+    echo "ERROR: CODEX_SHARED_PORT must be a numeric TCP port (got: $PORT)" >&2
+    exit 2
+    ;;
+esac
 WS_URL="ws://127.0.0.1:${PORT}"
-LOG_FILE="${CODEX_SHARED_LOG:-/tmp/codex-shared-appserver.log}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-mesh-mcp"
+LOG_FILE="${CODEX_SHARED_LOG:-${STATE_DIR}/codex-shared-appserver.log}"
 NO_PROXY_VAL="${CODEX_NO_PROXY:-localhost,127.0.0.1,::1}"
 MODE="ensure"
 
@@ -33,15 +40,22 @@ fi
 
 inspect_desktop_state() {
   /usr/bin/python3 - "$WS_URL" <<'PY'
-import re, subprocess, sys
+import os, re, subprocess, sys
 
 ws_url = sys.argv[1]
-out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=False).stdout
+my_uid = os.getuid()
+out = subprocess.run(["ps", "-axo", "uid=,pid=,command="], capture_output=True, text=True, check=False).stdout
 pids = []
 for line in out.splitlines():
-    parts = line.strip().split(None, 1)
-    if len(parts) == 2 and parts[1].startswith("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"):
-        pids.append(parts[0])
+    parts = line.strip().split(None, 2)
+    if len(parts) != 3:
+        continue
+    try:
+        uid = int(parts[0])
+    except ValueError:
+        continue
+    if uid == my_uid and parts[2].startswith("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"):
+        pids.append(parts[1])
 
 if not pids:
     print("state=stopped")
@@ -49,11 +63,11 @@ if not pids:
 
 pid = pids[0]
 env_out = subprocess.run(["ps", "eww", "-o", "command=", "-p", pid], capture_output=True, text=True, check=False).stdout
-attached = f"CODEX_APP_SERVER_WS_URL={ws_url}" in env_out
-leaked = sorted(set(re.findall(r"(?:^|\s)((?:http|https|all)_proxy=\S+)", env_out, flags=re.I)))
-print(f"state=running pid={pid} attached={1 if attached else 0} leaked_proxy={1 if leaked else 0}")
-if leaked:
-    print("leaked_vars=" + ",".join(leaked))
+attached = bool(re.search(rf"(?:^|\s)CODEX_APP_SERVER_WS_URL={re.escape(ws_url)}(?:\s|$)", env_out))
+leaked_names = sorted(set(re.findall(r"(?:^|\s)((?:http|https|all)_proxy)=", env_out, flags=re.I)))
+print(f"state=running pid={pid} attached={1 if attached else 0} leaked_proxy={1 if leaked_names else 0}")
+if leaked_names:
+    print("leaked_var_names=" + ",".join(leaked_names))
 PY
 }
 
@@ -74,16 +88,46 @@ if [ "$MODE" = "status" ]; then
 fi
 
 if [ "$MODE" = "restart-all" ]; then
-  /usr/bin/python3 - "$WS_URL" <<'PY'
-import os, signal, subprocess, sys, time
+  /usr/bin/python3 - "$CODEX_BUNDLED" "$WS_URL" <<'PY'
+import os, shlex, signal, subprocess, sys, time
 
-ws_url = sys.argv[1]
-out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=False).stdout
+bin_path, ws_url = sys.argv[1], sys.argv[2]
+bin_real = os.path.realpath(bin_path)
+my_uid = os.getuid()
+out = subprocess.run(["ps", "-axo", "uid=,pid=,command="], capture_output=True, text=True, check=False).stdout
 pids = []
 for line in out.splitlines():
-    parts = line.strip().split(None, 1)
-    if len(parts) == 2 and "app-server" in parts[1] and f"--listen {ws_url}" in parts[1]:
-        pids.append(int(parts[0]))
+    parts = line.strip().split(None, 2)
+    if len(parts) != 3:
+        continue
+    try:
+        uid = int(parts[0])
+        pid = int(parts[1])
+    except ValueError:
+        continue
+    if uid != my_uid or pid == os.getpid():
+        continue
+    cmd = parts[2]
+    matched_prefix = None
+    for prefix in (bin_path, bin_real):
+        if cmd == prefix or cmd.startswith(prefix + " "):
+            matched_prefix = prefix
+            break
+    if matched_prefix is None:
+        continue
+    tail = cmd[len(matched_prefix):]
+    try:
+        tokens = shlex.split(tail)
+    except ValueError:
+        tokens = tail.split()
+    has_subcmd = "app-server" in tokens
+    has_listen = any(
+        (tok == "--listen" and idx + 1 < len(tokens) and tokens[idx + 1] == ws_url)
+        or tok == f"--listen={ws_url}"
+        for idx, tok in enumerate(tokens)
+    )
+    if has_subcmd and has_listen:
+        pids.append(pid)
 for pid in pids:
     try:
         os.kill(pid, signal.SIGTERM)
@@ -107,15 +151,40 @@ fi
 
 if ! server_listening; then
   /usr/bin/python3 - "$CODEX_BUNDLED" "$WS_URL" "$LOG_FILE" "$NO_PROXY_VAL" <<'PY'
-import os, subprocess, sys
+import os, stat, subprocess, sys
 
 bin_path, ws_url, log_path, no_proxy_val = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 max_log_bytes = 2 * 1024 * 1024
-if os.path.exists(log_path) and os.path.getsize(log_path) > max_log_bytes:
+log_dir = os.path.dirname(os.path.abspath(log_path))
+os.makedirs(log_dir, mode=0o700, exist_ok=True)
+try:
+    os.chmod(log_dir, 0o700)
+except OSError:
+    pass
+
+def open_safe_log(path):
+    if os.path.lexists(path) and os.path.islink(path):
+        raise SystemExit(f"ERROR: refusing symlink log path: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        os.close(fd)
+        raise SystemExit(f"ERROR: log path is not a user-owned regular file: {path}")
+    os.fchmod(fd, 0o600)
+    return fd, st
+
+fd, st = open_safe_log(log_path)
+if st.st_size > max_log_bytes:
+    os.close(fd)
+    prev_path = log_path + ".prev"
+    if os.path.lexists(prev_path) and os.path.islink(prev_path):
+        raise SystemExit(f"ERROR: refusing symlink rotated log path: {prev_path}")
     try:
-        os.replace(log_path, log_path + ".prev")
+        os.replace(log_path, prev_path)
     except OSError:
         pass
+    fd, _ = open_safe_log(log_path)
 
 proxy_keys = {"http_proxy", "https_proxy", "all_proxy"}
 env = {k: v for k, v in os.environ.items() if k.lower() not in proxy_keys}
@@ -127,7 +196,7 @@ if opt_proxy:
     for k in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
         env[k] = opt_proxy
 
-with open(log_path, "ab") as log_fh, open(os.devnull, "rb") as devnull:
+with os.fdopen(fd, "ab") as log_fh, open(os.devnull, "rb") as devnull:
     subprocess.Popen(
         [
             bin_path,

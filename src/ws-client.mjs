@@ -5,6 +5,8 @@ import { isLoopbackWsUrl } from './config.mjs';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const DIRECT_AGENT = new http.Agent({ keepAlive: false });
+const VALID_OPCODES = new Set([0x0, 0x1, 0x2, 0x8, 0x9, 0xa]);
+const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true });
 
 export function computeAcceptKey(secWebSocketKey) {
   return crypto.createHash('sha1').update(`${secWebSocketKey}${WS_GUID}`).digest('base64');
@@ -35,6 +37,10 @@ export function encodeWsFrame(opcode, payloadBuf) {
     masked[i] = payload[i] ^ mask[i & 3];
   }
   return Buffer.concat([header, mask, masked]);
+}
+
+function decodeTextStrict(buf) {
+  return UTF8_FATAL.decode(buf);
 }
 
 export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000) {
@@ -124,6 +130,7 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
       const closeListeners = new Set();
       const queuedMessages = [];
       let isClosed = false;
+      let closeError = null;
 
       const emitMessage = (text) => {
         if (messageListeners.size === 0) {
@@ -136,13 +143,19 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
       const emitClose = (err) => {
         if (isClosed) return;
         isClosed = true;
-        for (const fn of closeListeners) fn(err);
+        closeError = err || null;
+        for (const fn of closeListeners) fn(closeError);
         closeListeners.clear();
         messageListeners.clear();
       };
 
       const failProtocol = (message) => {
         const err = new Error(message);
+        try {
+          socket.end(encodeWsFrame(0x8, Buffer.from([0x03, 0xea])));
+        } catch {
+          // ignore
+        }
         socket.destroy(err);
         emitClose(err);
       };
@@ -152,10 +165,34 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
           const b0 = buf[0];
           const b1 = buf[1];
           const fin = (b0 & 0x80) !== 0;
+          const rsv = b0 & 0x70;
           const opcode = b0 & 0x0f;
           const masked = (b1 & 0x80) !== 0;
           let payloadLen = b1 & 0x7f;
           let offset = 2;
+
+          if (rsv !== 0) {
+            failProtocol('Received WebSocket frame with non-zero RSV bits');
+            return;
+          }
+          if (!VALID_OPCODES.has(opcode)) {
+            failProtocol(`Received reserved WebSocket opcode 0x${opcode.toString(16)}`);
+            return;
+          }
+          if (masked) {
+            failProtocol('Received masked WebSocket frame from server (RFC 6455 violation)');
+            return;
+          }
+
+          const isControl = (opcode & 0x8) !== 0;
+          if (isControl && !fin) {
+            failProtocol('Received fragmented WebSocket control frame');
+            return;
+          }
+          if (isControl && payloadLen > 125) {
+            failProtocol('Received WebSocket control frame exceeding 125 bytes');
+            return;
+          }
 
           if (payloadLen === 126) {
             if (buf.length < 4) return;
@@ -176,20 +213,10 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
             failProtocol(`WebSocket frame exceeded ${MAX_FRAME_BYTES} byte cap`);
             return;
           }
+          if (buf.length < offset + payloadLen) return;
 
-          const maskLen = masked ? 4 : 0;
-          if (buf.length < offset + maskLen + payloadLen) return;
-
-          let payload = buf.subarray(offset + maskLen, offset + maskLen + payloadLen);
-          if (masked) {
-            const maskKey = buf.subarray(offset, offset + 4);
-            const unmasked = Buffer.allocUnsafe(payloadLen);
-            for (let i = 0; i < payloadLen; i += 1) unmasked[i] = payload[i] ^ maskKey[i & 3];
-            payload = unmasked;
-          } else {
-            payload = Buffer.from(payload);
-          }
-          buf = buf.subarray(offset + maskLen + payloadLen);
+          const payload = Buffer.from(buf.subarray(offset, offset + payloadLen));
+          buf = buf.subarray(offset + payloadLen);
 
           if (opcode === 0x8) {
             try {
@@ -212,7 +239,12 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
               return;
             }
             if (fin) {
-              emitMessage(payload.toString('utf8'));
+              try {
+                emitMessage(opcode === 0x1 ? decodeTextStrict(payload) : payload.toString('utf8'));
+              } catch {
+                failProtocol('Received WebSocket text frame with invalid UTF-8');
+                return;
+              }
             } else {
               fragOpcode = opcode;
               fragChunks = [payload];
@@ -230,11 +262,17 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
             }
             fragChunks.push(payload);
             if (fin) {
-              const text = Buffer.concat(fragChunks).toString('utf8');
+              const combined = Buffer.concat(fragChunks);
+              const origOpcode = fragOpcode;
               fragOpcode = 0;
               fragChunks = [];
               fragBytes = 0;
-              emitMessage(text);
+              try {
+                emitMessage(origOpcode === 0x1 ? decodeTextStrict(combined) : combined.toString('utf8'));
+              } catch {
+                failProtocol('Received fragmented WebSocket text message with invalid UTF-8');
+                return;
+              }
             }
           }
         }
@@ -250,16 +288,21 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
 
       resolve({
         sendText(text) {
-          if (!isClosed) socket.write(encodeWsFrame(0x1, Buffer.from(text, 'utf8')));
+          if (isClosed) throw new Error('Cannot send on closed WebSocket connection.');
+          socket.write(encodeWsFrame(0x1, Buffer.from(text, 'utf8')));
         },
         onMessage(fn) {
-          messageListeners.add(fn);
+          if (!isClosed) messageListeners.add(fn);
           if (queuedMessages.length > 0) {
             const drained = queuedMessages.splice(0, queuedMessages.length);
             for (const text of drained) fn(text);
           }
         },
         onClose(fn) {
+          if (isClosed) {
+            queueMicrotask(() => fn(closeError));
+            return;
+          }
           closeListeners.add(fn);
         },
         close() {

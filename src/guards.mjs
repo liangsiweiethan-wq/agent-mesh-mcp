@@ -32,6 +32,41 @@ const CLAUDE_PATH_REDACT_PATTERNS = [
   /~\/\.claude\/settings\.json/g,
 ];
 
+const SENSITIVE_KEY_NAMES = new Set([
+  'csrftoken',
+  'x-antigravity-csrf-token',
+  'x_antigravity_csrf_token',
+  'authorization',
+  'apikey',
+  'api_key',
+  'api-key',
+  'accesstoken',
+  'access_token',
+  'refreshtoken',
+  'refresh_token',
+  'secret',
+  'clientsecret',
+  'client_secret',
+  'password',
+  'passwd',
+  'privatekey',
+  'private_key',
+  'cookie',
+  'set-cookie',
+  'token',
+]);
+
+export function isSensitiveKeyName(key) {
+  if (typeof key !== 'string') return false;
+  const norm = key.trim().toLowerCase();
+  if (SENSITIVE_KEY_NAMES.has(norm)) return true;
+  if (norm.includes('csrf')) return true;
+  if (norm.endsWith('_secret') || norm.endsWith('-secret') || norm.endsWith('_apikey') || norm.endsWith('_api_key')) {
+    return true;
+  }
+  return false;
+}
+
 export function normalizeTarget(raw) {
   if (typeof raw !== 'string') {
     throw new Error(`Invalid target. Expected one of: ${VALID_TARGETS.join(', ')}`);
@@ -140,7 +175,7 @@ export function scrubDeep(obj, opts = {}) {
   if (obj && typeof obj === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(obj)) {
-      out[k] = scrubDeep(v, opts);
+      out[k] = isSensitiveKeyName(k) ? '[REDACTED]' : scrubDeep(v, opts);
     }
     return out;
   }

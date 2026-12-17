@@ -12,18 +12,18 @@
 
 1. **三端 6 向互通，共用原生桌面会话**：
    - **Claude (`claude`)**：对接 `ccdt` CLI（支持本地与远端容器化 `CC Desk` 服务端），覆盖 `sessions`、`status`、`logs`、`-p --bg`、`tell`（盘中插话）、`stop`（急停）、`wait`、`approve` / `deny` / `answer`。
-   - **Codex (`codex`)**：内置零依赖 RFC 6455 环回 WebSocket 客户端（校验 `Sec-WebSocket-Accept`、32 MiB 帧与分片上限、仅允许环回/Unix Socket），直连共享 `codex app-server`（默认 `ws://127.0.0.1:4591`），与附着的 `ChatGPT.app`（Codex Desktop）共用线程，支持原生 `turn/steer`（盘中插话，空闲自动回退 `turn/start`）与 `turn/interrupt`。附带 [`bin/codex-desktop-shared`](./bin/codex-desktop-shared) 一键拉起共享引擎并以干净代理环境附着桌面端。
+   - **Codex (`codex`)**：内置零依赖 RFC 6455 环回 WebSocket 客户端（校验 `Sec-WebSocket-Accept`、拒绝服务端掩码/非零 RSV/保留操作码/非法 UTF-8、32 MiB 帧与分片上限、仅允许环回/Unix Socket），直连共享 `codex app-server`（默认 `ws://127.0.0.1:4591`），与附着的 `ChatGPT.app`（Codex Desktop）共用线程，支持原生 `turn/steer`（盘中插话，仅在非活跃态回退 `turn/start`）与 `turn/interrupt`。附带 [`bin/codex-desktop-shared`](./bin/codex-desktop-shared) 一键拉起共享引擎并以干净代理环境附着桌面端。
    - **Antigravity (`agy`)**：自动发现本机 `daemon/hub_*.json`（拒绝软链、校验存活 PID 与环回地址），经代理旁路 `DIRECT_AGENT` 直连 `product.v1.ConversationService`（拒绝 3xx 重定向、8 MiB 响应上限、错误中自动脱敏 CSRF Token），配合只读 `node:sqlite` 与有界尾部 `transcript.jsonl` 读取（realpath 逃逸防线）完成查看与建聊；空闲续聊通过有头 `agy -r` 管理，并在服务端退出时优雅回收子进程。
 2. **明确诚实的能力边界**：
    - `claude` 与 `codex` 支持真正的盘中实时 `agent_steer` 与 `agent_interrupt`。
    - `agy` 桌面端 `ConversationService` 暂未暴露运行中轮次的外部 `steer` / `cancel` RPC：当目标为 `RUN_STATE_RUNNING` 的 UI 会话时，`agent_steer` 与 `agent_interrupt` 会明确返回边界说明而不假报成功；对本桥启动的 `agy` 续聊子进程则支持即时终止与重派。
 3. **防循环、防重发与写串行化**：
    - 启动时通过 `--caller` 隐藏自身目标并在运行时硬拦截自调用（`Blocked self-dispatch`）。
-   - 跨端消息自动写入 `[agent-mesh caller=<c> hop=<n>]` 接力标签，超过 `maxHops`（默认 `2`）直接阻断。
-   - 内置每会话串行锁（防止并发 `send`/`steer`/`interrupt` 竞态）与 `idempotency_key` 去重缓存（超时重试不重复派活，返回同一 `delivery_id`）。
+   - 跨端消息自动写入 `[agent-mesh caller=<c> hop=<n>]` 接力标签（覆盖 `agent_send`、`agent_steer` 及发往 `codex`/`agy` 的 `agent_answer`），超过 `maxHops`（默认 `2`）直接阻断。
+   - 内置每会话写串行锁与 `idempotency_key` 去重缓存（超时重试不重复派活，返回同一 `delivery_id`）；`agent_send` 等待阶段在锁外执行，且 `agent_interrupt` 绕过写队列以确保急停即时响应。
 4. **安全输入校验与分层脱敏**：
-   - 严格校验 `session_id`、`turn_id`、`model`、`effort`（拒绝控制字符、前导 `-` 参数注入与 `..` 路径穿越），限制单次 `prompt` 上限 128 KiB。
-   - 所有工具输出与错误信息均自动脱敏常见 API Key、Bearer Token、CSRF Token 与私钥块；支持通过 `redactLoopbackPorts` 按需屏蔽本地网关端口，对 `caller=claude` 额外屏蔽本地 `.codex`/`.claude` 敏感配置路径。
+   - 严格校验 `session_id`、`turn_id`、`model`、`effort`（拒绝控制字符、前导 `-` 参数注入与 `..` 路径穿越），对 `ccdt` 全部位置参数统一加 `--` 选项隔离符，限制单次 `prompt` 上限 128 KiB。
+   - 所有工具输出、结构化敏感字段（`csrfToken`、`authorization`、`apiKey` 等）与错误信息均自动脱敏，并在 HTTP 错误截断前先行擦除 CSRF Token；支持通过 `redactLoopbackPorts` 按需屏蔽本地网关端口，对 `caller=claude` 额外屏蔽本地 `.codex`/`.claude` 敏感配置路径。
 
 ---
 
@@ -56,7 +56,7 @@ npm run privacy-check
 # 4. 预演部署（不改磁盘）
 node scripts/install.mjs --dry-run
 
-# 5. 原子事务部署至 ~/.local/share/agent-mesh-mcp（保留已有 config.json）
+# 5. 带回滚的事务式分项替换部署至 ~/.local/share/agent-mesh-mcp（保留已有 config.json）
 npm run deploy
 ```
 
@@ -76,6 +76,8 @@ chmod +x ~/.local/share/agent-mesh-mcp/bin/codex-desktop-shared
 ```
 
 ### 2. 在三个客户端分别挂载（传入各自 `--caller`）
+
+> 注意：MCP 客户端通过 argv 数组直接启动 `node`，**不经过 Shell 展开 `~`**。在 JSON / TOML 配置文件中请务必填写真实绝对路径（例如 `/ABSOLUTE/PATH/TO/agent-mesh-mcp/server.mjs`）；下方的命令行示例使用 `"$HOME/..."`，会由当前 Shell 展开为绝对路径。
 
 - **Claude Code (`ccdt`)**：
   ```bash
@@ -97,7 +99,7 @@ chmod +x ~/.local/share/agent-mesh-mcp/bin/codex-desktop-shared
 
 ## 配置项与环境变量
 
-可通过 `--config <path>` 或 `AGENT_MESH_CONFIG` 加载 `config.json`（未指定时使用内置安全默认值）。优先级：**CLI 参数 > 环境变量 > `config.json` > 默认值**。
+可通过 `--config <path>` 或 `AGENT_MESH_CONFIG` 加载指定配置文件；若两者均未指定，会自动读取 `server.mjs` 同级目录下的 `config.json`（由 `npm run deploy` 预置并升级保留），均不存在时回退内置安全默认值。优先级：**CLI 参数 > 环境变量 > 配置文件 > 默认值**。
 
 | 配置键 | 类型 | 默认值 | 环境变量 | 说明 |
 |---|---|---|---|---|

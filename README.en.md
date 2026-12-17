@@ -12,18 +12,18 @@ Built strictly on Node.js `>= 24.0.0` built-in modules (`node:http`, `node:sqlit
 
 1. **6-Direction Real-Time Orchestration Across Native Desktop Sessions**:
    - **Claude (`claude`)**: Bridges through `ccdt` CLI (supporting both local and remote containerized `CC Desk` servers) for `sessions`, `status`, `logs`, `-p --bg`, `tell` (mid-turn steer), `stop` (interrupt), `wait`, and `approve` / `deny` / `answer`.
-   - **Codex (`codex`)**: Uses a zero-dependency RFC 6455 loopback WebSocket client (verifying `Sec-WebSocket-Accept`, capping single and fragmented frames at 32 MiB, refusing non-loopback hosts) to connect to a shared `codex app-server` (default `ws://127.0.0.1:4591`) attached to `ChatGPT.app`. Supports native `turn/steer` (with automatic fallback to `turn/start` when idle) and `turn/interrupt`. Ships with [`bin/codex-desktop-shared`](./bin/codex-desktop-shared) to launch the shared engine and attach Codex Desktop with scrubbed proxy variables.
+   - **Codex (`codex`)**: Uses a zero-dependency RFC 6455 loopback WebSocket client (verifying `Sec-WebSocket-Accept`, rejecting masked server frames, non-zero RSV bits, reserved opcodes, and invalid UTF-8, capping single and fragmented frames at 32 MiB, and refusing non-loopback hosts) to connect to a shared `codex app-server` (default `ws://127.0.0.1:4591`) attached to `ChatGPT.app`. Supports native `turn/steer` (falling back to `turn/start` only when the thread is not active) and `turn/interrupt`. Ships with [`bin/codex-desktop-shared`](./bin/codex-desktop-shared) to launch the shared engine and attach Codex Desktop with scrubbed proxy variables.
    - **Antigravity (`agy`)**: Discovers live `daemon/hub_*.json` endpoints (rejecting symlinks, checking PID liveness and loopback host), calls `product.v1.ConversationService` via a proxy-bypassing `DIRECT_AGENT` (rejecting 3xx redirects, capping responses at 8 MiB, redacting CSRF tokens on error), maps `cwd -> projectId` via read-only `node:sqlite`, and reads bounded tails of `transcript.jsonl` with realpath containment. Idle follow-ups use headed `agy -r` with graceful child termination on server shutdown.
 2. **Honest Capability Boundaries**:
    - `claude` and `codex` support true mid-turn `agent_steer` and `agent_interrupt`.
    - Antigravity Desktop's `ConversationService` does not expose external mid-turn steer or cancel RPCs for UI-running turns: when a target UI conversation is `RUN_STATE_RUNNING`, `agent_steer` and `agent_interrupt` return explicit, honest boundary responses rather than faking success; bridge-launched `agy` resume jobs support immediate cancellation and re-dispatch.
 3. **Anti-Loop, Idempotency & Per-Session Serialization**:
    - `--caller` removes the calling agent from its own tool enum and enforces hard runtime self-dispatch blocking (`Blocked self-dispatch`).
-   - Outbound messages carry `[agent-mesh caller=<c> hop=<n>]` markers and hard-stop relay chains exceeding `maxHops` (default `2`).
-   - Built-in per-session write mutex prevents concurrent `send`/`steer`/`interrupt` races, and optional `idempotency_key` caches receipts (`delivery_id`) so retries never double-dispatch.
+   - Outbound messages carry `[agent-mesh caller=<c> hop=<n>]` markers (covering `agent_send`, `agent_steer`, and `agent_answer` to `codex`/`agy`) and hard-stop relay chains exceeding `maxHops` (default `2`).
+   - Built-in per-session write mutex and optional `idempotency_key` receipt cache (`delivery_id`) prevent double-dispatch on retries; `agent_send` waits outside the lock and `agent_interrupt` bypasses the write queue so emergency stops are never blocked.
 4. **Strict Input Validation & Layered Redaction**:
-   - Validates `session_id`, `turn_id`, `model`, and `effort` against control characters, leading-dash CLI flag injection, and `..` traversal; enforces a 128 KiB prompt byte limit.
-   - Scrubs common API keys, Bearer tokens, CSRF tokens, and private key blocks from all tool outputs and error strings; supports configurable `redactLoopbackPorts` and automatically redacts local `.codex`/`.claude` config paths for `caller=claude`.
+   - Validates `session_id`, `turn_id`, `model`, and `effort` against control characters, leading-dash CLI flag injection, and `..` traversal; places a POSIX `--` option delimiter before all `ccdt` positional arguments; enforces a 128 KiB prompt byte limit.
+   - Scrubs common API keys, Bearer tokens, structured sensitive keys (`csrfToken`, `authorization`, `apiKey`, etc.), and private key blocks from all tool outputs and error strings, redacting CSRF tokens before HTTP error truncation; supports configurable `redactLoopbackPorts` and automatically redacts local `.codex`/`.claude` config paths for `caller=claude`.
 
 ---
 
@@ -56,7 +56,7 @@ npm run privacy-check
 # 4. Preview deployment without modifying disk
 node scripts/install.mjs --dry-run
 
-# 5. Atomically deploy to ~/.local/share/agent-mesh-mcp (preserves config.json)
+# 5. Transactional per-entry staged deployment with rollback to ~/.local/share/agent-mesh-mcp (preserves config.json)
 npm run deploy
 ```
 
@@ -75,6 +75,8 @@ chmod +x ~/.local/share/agent-mesh-mcp/bin/codex-desktop-shared
 ```
 
 ### 2. Mount on Each Agent Host (with its own `--caller`)
+
+> Note: MCP clients spawn `node` directly from an argv array without a shell, so `~` is **not** expanded. Always use a real absolute path in JSON/TOML config files (e.g., `/ABSOLUTE/PATH/TO/agent-mesh-mcp/server.mjs`). The shell commands below use `"$HOME/..."` which expands to an absolute path before registration.
 
 - **Claude Code (`ccdt`)**:
   ```bash
@@ -96,7 +98,7 @@ chmod +x ~/.local/share/agent-mesh-mcp/bin/codex-desktop-shared
 
 ## Configuration & Environment Variables
 
-Load an optional `config.json` via `--config <path>` or `AGENT_MESH_CONFIG`. Precedence: **CLI flags > environment variables > `config.json` > defaults**.
+Load an optional config file via `--config <path>` or `AGENT_MESH_CONFIG`. When neither is specified, `agent-mesh-mcp` automatically loads a sibling `config.json` next to `server.mjs` (seeded and preserved across upgrades by `npm run deploy`), falling back to built-in defaults. Precedence: **CLI flags > environment variables > config file > defaults**.
 
 | Key | Type | Default | Env Override | Description |
 |---|---|---|---|---|

@@ -56,6 +56,24 @@ test('scrubDeep redacts secrets, configured loopback ports, and claude-only loca
 
   const forClaude = scrubDeep(dirty, { forClaude: true, redactLoopbackPorts: [4321] });
   assert.doesNotMatch(forClaude.msg, /config\.toml/);
+
+  // Structured sensitive keys are redacted while benign keys remain intact
+  const structured = scrubDeep(
+    {
+      csrfToken: 'plain-short-csrf-val',
+      headers: { 'x-antigravity-csrf-token': 'hdr-csrf-val', authorization: 'custom-auth-val' },
+      apiKey: 'raw-key-val',
+      tokenCount: 42,
+      session_id: 'sess-123',
+    },
+    { forClaude: false },
+  );
+  assert.equal(structured.csrfToken, '[REDACTED]');
+  assert.equal(structured.headers['x-antigravity-csrf-token'], '[REDACTED]');
+  assert.equal(structured.headers.authorization, '[REDACTED]');
+  assert.equal(structured.apiKey, '[REDACTED]');
+  assert.equal(structured.tokenCount, 42);
+  assert.equal(structured.session_id, 'sess-123');
 });
 
 test('loadConfig merges file, env, and overrides while rejecting non-loopback ws URLs', () => {
@@ -84,6 +102,13 @@ test('loadConfig merges file, env, and overrides while rejecting non-loopback ws
     );
     assert.throws(() => loadConfig({ overrides: { caller: 'invalid' }, env: {} }), /Invalid caller/);
     assert.equal(DEFAULT_CONFIG.maxHops, 2);
+
+    // Automatic fallback to sibling config.json when neither configPath nor env is set
+    const siblingCfg = path.join(dir, 'config.json');
+    fs.writeFileSync(siblingCfg, JSON.stringify({ maxHops: 5, ccdtServer: 'auto-sibling' }), 'utf8');
+    const autoLoaded = loadConfig({ defaultConfigPath: siblingCfg, env: {}, home: dir });
+    assert.equal(autoLoaded.maxHops, 5);
+    assert.equal(autoLoaded.ccdtServer, 'auto-sibling');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -152,4 +177,35 @@ test('delivery store serializes writes per lock key and deduplicates idempotency
   });
   assert.equal(execCount, 2);
   assert.equal(afterTtl.fresh, true);
+});
+
+test('delivery store propagates adapter failures with zero unhandledRejection and unlocks queue', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const store = createDeliveryStore({ ttlMs: 5000 });
+    await assert.rejects(
+      () => store.runSerialized('codex:th-err', async () => { throw new Error('boom-serial'); }),
+      /boom-serial/,
+    );
+    await assert.rejects(
+      () =>
+        store.executeWithIdempotency({
+          scopeKey: 'send:codex:th-err',
+          idempotencyKey: 'k-fail',
+          lockKey: 'codex:th-err',
+          fn: async () => {
+            throw new Error('boom-idem');
+          },
+        }),
+      /boom-idem/,
+    );
+    const recovered = await store.runSerialized('codex:th-err', async () => ({ recovered: true }));
+    assert.equal(recovered.recovered, true);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(unhandled.length, 0, `Unexpected unhandledRejections: ${unhandled.join(', ')}`);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });
