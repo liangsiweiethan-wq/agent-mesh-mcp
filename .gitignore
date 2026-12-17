@@ -1,0 +1,11 @@
+.DS_Store
+node_modules/
+config.json
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+!.env.example
+tmp/

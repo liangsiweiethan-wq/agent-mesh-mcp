@@ -1,0 +1,16 @@
+{
+  "caller": "manual",
+  "maxHops": 2,
+  "ccdtBin": "ccdt",
+  "ccdtServer": "",
+  "codexWsUrl": "ws://127.0.0.1:4591",
+  "codexSockPath": "~/.codex/app-server-control/app-server-control.sock",
+  "codexBin": "",
+  "agyBin": "agy",
+  "agyAppDataDir": "~/.gemini/antigravity",
+  "defaultWaitSec": 45,
+  "maxWaitSec": 120,
+  "rpcTimeoutMs": 20000,
+  "idempotencyTtlMs": 300000,
+  "redactLoopbackPorts": []
+}

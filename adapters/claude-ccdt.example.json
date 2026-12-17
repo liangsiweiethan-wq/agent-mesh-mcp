@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agent-mesh": {
+      "command": "node",
+      "args": [
+        "~/.local/share/agent-mesh-mcp/server.mjs",
+        "--caller",
+        "claude"
+      ]
+    }
+  }
+}

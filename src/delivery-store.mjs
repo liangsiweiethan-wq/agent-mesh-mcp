@@ -1,0 +1,78 @@
+import crypto from 'node:crypto';
+
+export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = () => Date.now() } = {}) {
+  const queues = new Map();
+  const completed = new Map();
+  const inflight = new Map();
+
+  function pruneExpired() {
+    const now = nowFn();
+    for (const [k, entry] of completed.entries()) {
+      if (now - entry.storedAt > ttlMs) completed.delete(k);
+    }
+    while (completed.size > maxEntries) {
+      const oldestKey = completed.keys().next().value;
+      if (oldestKey === undefined) break;
+      completed.delete(oldestKey);
+    }
+  }
+
+  function runSerialized(lockKey, fn) {
+    const prev = queues.get(lockKey) || Promise.resolve();
+    const next = prev.then(
+      () => fn(),
+      () => fn(),
+    );
+    const tail = next.finally(() => {
+      if (queues.get(lockKey) === tail) queues.delete(lockKey);
+    });
+    queues.set(lockKey, tail);
+    return next;
+  }
+
+  async function executeWithIdempotency({ scopeKey, idempotencyKey, lockKey, fn }) {
+    pruneExpired();
+    const deliveryId = idempotencyKey ? `${scopeKey}:${idempotencyKey}` : null;
+
+    if (deliveryId) {
+      const cached = completed.get(deliveryId);
+      if (cached && nowFn() - cached.storedAt <= ttlMs) {
+        return { ...cached.result, delivery_id: cached.receiptId, deduplicated: true };
+      }
+      const pending = inflight.get(deliveryId);
+      if (pending) {
+        const result = await pending;
+        return { ...result, deduplicated: true };
+      }
+    }
+
+    const receiptId = idempotencyKey
+      ? `dlv_${crypto.createHash('sha256').update(deliveryId).digest('hex').slice(0, 16)}`
+      : `dlv_${crypto.randomBytes(8).toString('hex')}`;
+
+    const runPromise = runSerialized(lockKey, async () => {
+      const res = await fn();
+      const enriched = { ...res, delivery_id: receiptId };
+      if (deliveryId) {
+        completed.set(deliveryId, { receiptId, result: enriched, storedAt: nowFn() });
+        pruneExpired();
+      }
+      return enriched;
+    });
+
+    if (deliveryId) {
+      inflight.set(deliveryId, runPromise);
+      runPromise.finally(() => {
+        if (inflight.get(deliveryId) === runPromise) inflight.delete(deliveryId);
+      });
+    }
+
+    return await runPromise;
+  }
+
+  return {
+    runSerialized,
+    executeWithIdempotency,
+    size: () => completed.size,
+  };
+}

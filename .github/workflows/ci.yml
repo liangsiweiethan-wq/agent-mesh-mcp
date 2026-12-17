@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node-version: [24]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Syntax, LOC, sink, and doc parity check
+        run: npm run check
+
+      - name: Run unit and MCP contract tests
+        run: npm test
+
+      - name: Privacy and artifact scan
+        run: npm run privacy-check
+
+      - name: Install dry-run and upgrade smoke test
+        shell: bash
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+
+          const sandbox = mkdtempSync(join(tmpdir(), 'agent-mesh-mcp-ci-'));
+          const targetDir = join(sandbox, 'share', 'agent-mesh-mcp');
+          try {
+            const dryOut = execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir, '--dry-run'], { encoding: 'utf8' });
+            assert.equal(JSON.parse(dryOut).dryRun, true);
+            assert.equal(existsSync(targetDir), false);
+
+            execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], { stdio: 'inherit' });
+            for (const rel of ['server.mjs', 'package.json', 'config.json', 'src/server.mjs', 'src/ws-client.mjs', 'bin/codex-desktop-shared']) {
+              assert.equal(existsSync(join(targetDir, rel)), true, `Missing installed file: ${rel}`);
+            }
+
+            writeFileSync(join(targetDir, 'config.json'), JSON.stringify({ maxHops: 3 }), 'utf8');
+            execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], { stdio: 'inherit' });
+            assert.deepEqual(JSON.parse(readFileSync(join(targetDir, 'config.json'), 'utf8')), { maxHops: 3 });
+          } finally {
+            rmSync(sandbox, { recursive: true, force: true });
+          }
+          EOF

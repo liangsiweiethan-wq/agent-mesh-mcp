@@ -1,0 +1,142 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { clampInt, VALID_CALLERS } from './guards.mjs';
+
+export const PACKAGE_VERSION = '0.2.0';
+
+export const DEFAULT_CONFIG = Object.freeze({
+  caller: 'manual',
+  maxHops: 2,
+  ccdtBin: 'ccdt',
+  ccdtServer: '',
+  codexWsUrl: 'ws://127.0.0.1:4591',
+  codexSockPath: '~/.codex/app-server-control/app-server-control.sock',
+  codexBin: '',
+  agyBin: 'agy',
+  agyAppDataDir: '~/.gemini/antigravity',
+  defaultWaitSec: 45,
+  maxWaitSec: 120,
+  rpcTimeoutMs: 20000,
+  idempotencyTtlMs: 300000,
+  redactLoopbackPorts: [],
+});
+
+export function expandHomePath(raw, home = os.homedir()) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') return home;
+  if (trimmed.startsWith('~/')) return path.join(home, trimmed.slice(2));
+  return trimmed;
+}
+
+export function isLoopbackWsUrl(rawUrl) {
+  if (!rawUrl) return true;
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === 'ws:' && ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function parsePortList(value) {
+  if (Array.isArray(value)) {
+    return [...new Set(value.map(Number).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535))];
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return [
+      ...new Set(
+        value
+          .split(',')
+          .map((s) => Number(s.trim()))
+          .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535),
+      ),
+    ];
+  }
+  return [];
+}
+
+function normalizeCaller(raw) {
+  const c = String(raw || '').trim().toLowerCase();
+  if (!c) return 'manual';
+  if (!VALID_CALLERS.includes(c)) {
+    throw new Error(`Invalid caller "${raw}". Expected one of: ${VALID_CALLERS.join(', ')}`);
+  }
+  return c;
+}
+
+export function resolveExecutable(configured, fallbackSubpath, home = os.homedir()) {
+  const expanded = expandHomePath(configured, home);
+  if (expanded && expanded.includes(path.sep)) return expanded;
+  if (expanded && fallbackSubpath) {
+    const localCandidate = path.join(home, fallbackSubpath);
+    if (fs.existsSync(localCandidate)) return localCandidate;
+  }
+  return expanded || path.join(home, fallbackSubpath);
+}
+
+export function loadConfig({
+  configPath = '',
+  overrides = {},
+  env = process.env,
+  home = os.homedir(),
+} = {}) {
+  const resolvedCfgPath = expandHomePath(configPath || env.AGENT_MESH_CONFIG || '', home);
+  let fileCfg = {};
+  if (resolvedCfgPath) {
+    if (!fs.existsSync(resolvedCfgPath)) {
+      throw new Error(`Config file not found: ${resolvedCfgPath}`);
+    }
+    const parsed = JSON.parse(fs.readFileSync(resolvedCfgPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Config file must contain a JSON object: ${resolvedCfgPath}`);
+    }
+    fileCfg = parsed;
+  }
+
+  const envCfg = {};
+  if (env.AGENT_MESH_CALLER) envCfg.caller = env.AGENT_MESH_CALLER;
+  if (env.AGENT_MESH_MAX_HOPS) envCfg.maxHops = Number(env.AGENT_MESH_MAX_HOPS);
+  if (env.AGENT_MESH_CCDT_BIN) envCfg.ccdtBin = env.AGENT_MESH_CCDT_BIN;
+  if (env.AGENT_MESH_CCDT_SERVER !== undefined) envCfg.ccdtServer = env.AGENT_MESH_CCDT_SERVER;
+  if (env.AGENT_MESH_CODEX_WS_URL !== undefined) envCfg.codexWsUrl = env.AGENT_MESH_CODEX_WS_URL;
+  if (env.AGENT_MESH_CODEX_SOCK !== undefined) envCfg.codexSockPath = env.AGENT_MESH_CODEX_SOCK;
+  if (env.AGENT_MESH_CODEX_BIN) envCfg.codexBin = env.AGENT_MESH_CODEX_BIN;
+  if (env.AGENT_MESH_AGY_BIN) envCfg.agyBin = env.AGENT_MESH_AGY_BIN;
+  if (env.AGENT_MESH_AGY_DATA_DIR) envCfg.agyAppDataDir = env.AGENT_MESH_AGY_DATA_DIR;
+  if (env.AGENT_MESH_REDACT_PORTS) envCfg.redactLoopbackPorts = parsePortList(env.AGENT_MESH_REDACT_PORTS);
+
+  const cleanOverrides = {};
+  for (const [k, v] of Object.entries(overrides || {})) {
+    if (v !== undefined) cleanOverrides[k] = v;
+  }
+
+  const merged = { ...DEFAULT_CONFIG, ...fileCfg, ...envCfg, ...cleanOverrides };
+  const caller = normalizeCaller(merged.caller);
+  const codexWsUrl = String(merged.codexWsUrl ?? '').trim();
+  if (codexWsUrl && !isLoopbackWsUrl(codexWsUrl)) {
+    throw new Error(`Refused non-loopback codexWsUrl: "${codexWsUrl}" (only ws://127.0.0.1, localhost, or [::1] allowed).`);
+  }
+
+  const maxWaitSec = clampInt(merged.maxWaitSec, DEFAULT_CONFIG.maxWaitSec, 10, 300);
+  const defaultWaitSec = clampInt(merged.defaultWaitSec, DEFAULT_CONFIG.defaultWaitSec, 5, maxWaitSec);
+
+  return {
+    caller,
+    maxHops: clampInt(merged.maxHops, DEFAULT_CONFIG.maxHops, 1, 5),
+    ccdtBin: resolveExecutable(merged.ccdtBin, '.local/bin/ccdt', home),
+    ccdtServer: String(merged.ccdtServer || '').trim(),
+    codexWsUrl,
+    codexSockPath: expandHomePath(merged.codexSockPath, home),
+    codexBin: expandHomePath(merged.codexBin, home),
+    agyBin: resolveExecutable(merged.agyBin, '.local/bin/agy', home),
+    agyAppDataDir: expandHomePath(merged.agyAppDataDir, home),
+    defaultWaitSec,
+    maxWaitSec,
+    rpcTimeoutMs: clampInt(merged.rpcTimeoutMs, DEFAULT_CONFIG.rpcTimeoutMs, 2000, 120000),
+    idempotencyTtlMs: clampInt(merged.idempotencyTtlMs, DEFAULT_CONFIG.idempotencyTtlMs, 10000, 3600000),
+    redactLoopbackPorts: parsePortList(merged.redactLoopbackPorts),
+  };
+}
