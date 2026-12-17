@@ -8,6 +8,7 @@
   "codexBin": "",
   "agyBin": "agy",
   "agyAppDataDir": "~/.gemini/antigravity",
+  "agyCliDataDir": "~/.gemini/antigravity-cli",
   "defaultWaitSec": 45,
   "maxWaitSec": 120,
   "rpcTimeoutMs": 20000,

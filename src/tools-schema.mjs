@@ -13,7 +13,7 @@ export function buildToolsSchema(caller = 'manual') {
     {
       name: 'agent_list',
       description:
-        'List active and recent desktop sessions on the target agent (claude via ccdt, codex via local app-server daemon, or agy via Antigravity Desktop).',
+        'List active and recent sessions on the target agent (claude via ccdt, codex via local app-server daemon, or agy via Antigravity Desktop and CLI).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -40,7 +40,7 @@ export function buildToolsSchema(caller = 'manual') {
     {
       name: 'agent_read',
       description:
-        'Inspect current state, recent messages/tool actions, and optional git diff --stat of a target desktop session.',
+        'Inspect current state, recent messages/tool actions, and optional git diff --stat of a target session (including Antigravity Desktop and CLI sessions).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -120,7 +120,7 @@ export function buildToolsSchema(caller = 'manual') {
     {
       name: 'agent_steer',
       description:
-        'Inject mid-turn steering instructions into a running session (claude: ccdt tell; codex: turn/steer, falling back to turn/start if idle; agy: cancel+resume on tracked CLI or report desktop boundary).',
+        'Inject mid-turn steering instructions into a running session (claude: ccdt tell; codex: turn/steer, falling back to turn/start if idle; agy: cancel+resume on tracked CLI jobs or report Desktop/CLI interactive boundary).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,

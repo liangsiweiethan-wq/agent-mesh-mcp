@@ -2,6 +2,16 @@
 
 All notable changes to `agent-mesh-mcp` are documented in this file.
 
+## [0.3.0] - 2026-12-17
+
+### Added
+- Dual-source **Antigravity Desktop + Antigravity CLI** (`~/.gemini/antigravity-cli`) support in `src/adapters/agy-client.mjs`, `src/adapters/agy-store.mjs`, `src/adapters/agy-resolver.mjs`, `src/adapters/agy-list.mjs`, and `src/adapters/agy-desktop.mjs`:
+  - Discovers live `daemon/cli_*.json` daemons (multi-instance aggregation, symlink-safe `daemon/` check + `O_NOFOLLOW` same-fd reads, PID-verified) alongside `daemon/hub_*.json` and read-only SQLite (`conversation_summaries.db`) + `brain/*/transcript.jsonl`.
+  - Merges Desktop and CLI sessions in `agent_list` with `source: "desktop" | "cli"`, paginated multi-workspace `cwd` filtering, partial-error reporting, and unified dual-source running/ambiguity protection.
+  - Supports `agent_read`, bounded-timeout `agent_wait` (snapshot-consistent, fail-closed on uncertain live daemon status), idle `agent_send` (`agy -r` with spawn confirmation), interrupt-generation-safe `agent_steer` (preserving `cwd`/`model`), and honest running-state boundary reporting for interactive CLI terminal sessions without requiring `Antigravity.app` to be open.
+  - Pre-truncation secret redaction on SQLite titles/previews and modular child-process extraction (`src/adapters/agy-process.mjs`).
+- Added `agyCliDataDir` config key (`~/.gemini/antigravity-cli`) and `AGENT_MESH_AGY_CLI_DATA_DIR` environment override, plus modular child-process extraction (`src/adapters/agy-process.mjs`).
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

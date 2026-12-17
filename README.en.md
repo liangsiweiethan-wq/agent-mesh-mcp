@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [Security Policy](./SECURITY.md) | [Changelog](./CHANGELOG.md) | [MIT License](./LICENSE)
 
-A **zero-dependency** 3-way local Model Context Protocol (MCP) server (v0.2.0) enabling real-time 6-direction orchestration across **Claude Code (`ccdt` / CC Desk)**, **Codex Desktop (`ChatGPT.app` / `codex app-server`)**, and **Google Antigravity (`Antigravity.app` / `agy`)**.
+A **zero-dependency** 3-way local Model Context Protocol (MCP) server (v0.3.0) enabling real-time 6-direction orchestration across **Claude Code (`ccdt` / CC Desk)**, **Codex Desktop (`ChatGPT.app` / `codex app-server`)**, and **Google Antigravity (`Antigravity.app` + `agy` CLI)**.
 
 Built strictly on Node.js `>= 24.0.0` built-in modules (`node:http`, `node:sqlite`, `node:child_process`, `node:crypto`). It performs **no reverse proxying, no credential extraction or forwarding, and no official binary patching**; it orchestrates your already signed-in local desktop clients strictly over their official local interfaces.
 
@@ -13,10 +13,10 @@ Built strictly on Node.js `>= 24.0.0` built-in modules (`node:http`, `node:sqlit
 1. **6-Direction Real-Time Orchestration Across Native Desktop Sessions**:
    - **Claude (`claude`)**: Bridges through `ccdt` CLI (supporting both local and remote containerized `CC Desk` servers) for `sessions`, `status`, `logs`, `-p --bg`, `tell` (mid-turn steer), `stop` (interrupt), `wait`, and `approve` / `deny` / `answer`.
    - **Codex (`codex`)**: Uses a zero-dependency RFC 6455 loopback WebSocket client (verifying `Sec-WebSocket-Accept`, rejecting masked server frames, non-zero RSV bits, reserved opcodes, and invalid UTF-8, capping single and fragmented frames at 32 MiB, and refusing non-loopback hosts) to connect to a shared `codex app-server` (default `ws://127.0.0.1:4591`) attached to `ChatGPT.app`. Supports native `turn/steer` (falling back to `turn/start` only when the thread is not active) and `turn/interrupt`. Ships with [`bin/codex-desktop-shared`](./bin/codex-desktop-shared) to launch the shared engine and attach Codex Desktop with scrubbed proxy variables.
-   - **Antigravity (`agy`)**: Discovers live `daemon/hub_*.json` endpoints (rejecting symlinks, checking PID liveness and loopback host), calls `product.v1.ConversationService` via a proxy-bypassing `DIRECT_AGENT` (rejecting 3xx redirects, capping responses at 8 MiB, redacting CSRF tokens on error), maps `cwd -> projectId` via read-only `node:sqlite`, and reads bounded tails of `transcript.jsonl` with realpath containment. Idle follow-ups use headed `agy -r` with graceful child termination on server shutdown.
+   - **Antigravity (`agy`)**: Supports both **Antigravity Desktop** (`daemon/hub_*.json`) and **Antigravity CLI** (`~/.gemini/antigravity-cli/daemon/cli_*.json` + read-only SQLite and `brain/`). Rejects symlinks, verifies live PIDs and loopback hosts, calls `product.v1.ConversationService` via a proxy-bypassing `DIRECT_AGENT` (rejecting 3xx redirects, capping responses at 8 MiB, redacting CSRF tokens on error), merges Desktop and CLI sessions with `source: "desktop" | "cli"` and `cwd` filtering, and reads bounded tails of `transcript.jsonl` with realpath containment. Idle follow-ups use `agy -r` with graceful child termination on server shutdown.
 2. **Honest Capability Boundaries**:
    - `claude` and `codex` support true mid-turn `agent_steer` and `agent_interrupt`.
-   - Antigravity Desktop's `ConversationService` does not expose external mid-turn steer or cancel RPCs for UI-running turns: when a target UI conversation is `RUN_STATE_RUNNING`, `agent_steer` and `agent_interrupt` return explicit, honest boundary responses rather than faking success; bridge-launched `agy` resume jobs support immediate cancellation and re-dispatch.
+   - Antigravity Desktop and interactive CLI `ConversationService` do not expose external mid-turn steer or cancel RPCs for externally running turns: when a target UI or interactive CLI conversation is `RUN_STATE_RUNNING`, `agent_steer` and `agent_interrupt` return explicit, honest boundary responses rather than faking success; bridge-launched `agy` resume jobs support immediate cancellation and re-dispatch.
 3. **Anti-Loop, Idempotency & Per-Session Serialization**:
    - `--caller` removes the calling agent from its own tool enum and enforces hard runtime self-dispatch blocking (`Blocked self-dispatch`).
    - Outbound messages carry `[agent-mesh caller=<c> hop=<n>]` markers (covering `agent_send`, `agent_steer`, and `agent_answer` to `codex`/`agy`) and hard-stop relay chains exceeding `maxHops` (default `2`).
@@ -31,11 +31,11 @@ Built strictly on Node.js `>= 24.0.0` built-in modules (`node:http`, `node:sqlit
 
 | Tool | Claude (`ccdt`) | Codex Desktop (`app-server`) | Antigravity (`Antigravity.app` + `agy`) |
 | :--- | :--- | :--- | :--- |
-| `agent_list` | `ccdt sessions --all` | `thread/list` | `ListConversations` + `cwd -> projectId` |
-| `agent_read` | `status` + `logs` + `git diff --stat` | `thread/read` + `turns/list` + `git diff --stat` | `GetConversation` + tail `transcript.jsonl` + `git diff --stat` |
-| `agent_send` | `ccdt -p --bg` (new or `--session`) | `thread/start` / `resume` + `turn/start` | `CreateConversation` / idle `agy -r` |
-| `agent_steer` | Native mid-turn (`ccdt tell`) | Native mid-turn (`turn/steer`, idle fallback `turn/start`) | Managed CLI cancel+resume; honest UI boundary when running |
-| `agent_interrupt` | Native stop (`ccdt stop`) | Native stop (`turn/interrupt`) | Managed CLI `SIGTERM -> SIGKILL`; honest UI notice |
+| `agent_list` | `ccdt sessions --all` | `thread/list` | Dual-source Desktop + CLI `ListConversations` + read-only SQLite + `cwd` filter |
+| `agent_read` | `status` + `logs` + `git diff --stat` | `thread/read` + `turns/list` + `git diff --stat` | Desktop / CLI `GetConversation` + tail `transcript.jsonl` + `git diff --stat` |
+| `agent_send` | `ccdt -p --bg` (new or `--session`) | `thread/start` / `resume` + `turn/start` | Desktop `CreateConversation` / idle `agy -r` (CLI-only resume supported) |
+| `agent_steer` | Native mid-turn (`ccdt tell`) | Native mid-turn (`turn/steer`, idle fallback `turn/start`) | Managed resume cancel+re-dispatch; honest UI & interactive CLI boundary when running |
+| `agent_interrupt` | Native stop (`ccdt stop`) | Native stop (`turn/interrupt`) | Managed resume `SIGTERM -> SIGKILL`; honest UI & interactive CLI notice |
 | `agent_wait` | `ccdt wait --timeout` | Polls `active_turn_id` and approval flags | Polls `runState` and managed CLI state |
 | `agent_answer` | Native `approve` / `deny` / `answer` | Delivered via `turn/steer` or next turn (modal approvals require UI click) | Delivered via idle resume turn |
 
@@ -111,6 +111,7 @@ Load an optional config file via `--config <path>` or `AGENT_MESH_CONFIG`. When 
 | `codexBin` | `string` | `""` | `AGENT_MESH_CODEX_BIN` | Optional `codex` binary path override |
 | `agyBin` | `string` | `"agy"` | `AGENT_MESH_AGY_BIN` | Executable path or command name for `agy` CLI |
 | `agyAppDataDir` | `string` | `"~/.gemini/antigravity"` | `AGENT_MESH_AGY_DATA_DIR` | Antigravity Desktop data directory |
+| `agyCliDataDir` | `string` | `"~/.gemini/antigravity-cli"` | `AGENT_MESH_AGY_CLI_DATA_DIR` | Antigravity CLI data directory (empty disables CLI discovery) |
 | `defaultWaitSec` | `integer` | `45` | — | Default wait duration in seconds for `agent_wait` |
 | `maxWaitSec` | `integer` | `120` | — | Hard upper wait cap in seconds |
 | `rpcTimeoutMs` | `integer` | `20000` | — | Per-RPC / subprocess timeout in milliseconds |

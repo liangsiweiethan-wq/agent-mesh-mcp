@@ -81,9 +81,12 @@ export function createAgentMeshServer(options = {}) {
     }),
     agy: createAgyDesktopAdapter({
       appDataDir: cfg.agyAppDataDir,
+      cliDataDir: cfg.agyCliDataDir,
       agyBin: cfg.agyBin,
       defaultWaitSec: cfg.defaultWaitSec,
       maxWaitSec: cfg.maxWaitSec,
+      rpcTimeoutMs: cfg.rpcTimeoutMs,
+      scrubOpts,
     }),
   };
 
@@ -117,13 +120,18 @@ export function createAgentMeshServer(options = {}) {
       const { taggedPrompt, hop } = checkAndTagHop(args.prompt, normCaller, cfg.maxHops);
       const waitSec = clampInt(args.wait_sec, 0, 0, cfg.maxWaitSec);
 
+      const lockKey = `${target}:${sid || 'create'}`;
+      const enqueuedEpoch = sid ? deliveryStore.getInterruptEpoch(lockKey) : null;
       // Dispatch strictly under lock & idempotency cache with wait_sec=0 so wait never blocks interrupt/steer.
       const dispatched = await deliveryStore.executeWithIdempotency({
         scopeKey: `send:${target}:${sid || 'new'}`,
         idempotencyKey: idemKey,
-        lockKey: `${target}:${sid || 'create'}`,
+        lockKey,
         minTtlMs: waitSec > 0 ? cfg.idempotencyTtlMs + waitSec * 1000 : 0,
         fn: async () => {
+          if (sid && deliveryStore.getInterruptEpoch(lockKey) !== enqueuedEpoch) {
+            throw new Error(`agent_send aborted because ${target} session ${sid} was interrupted while queued.`);
+          }
           const out = await adapter.send({
             ...args,
             ...(sid ? { session_id: sid } : {}),
@@ -161,11 +169,16 @@ export function createAgentMeshServer(options = {}) {
       const sid = assertValidSessionId(args.session_id);
       const idemKey = assertValidOptionalToken(args.idempotency_key, 'idempotency_key');
       const { taggedPrompt, hop } = checkAndTagHop(args.prompt, normCaller, cfg.maxHops);
+      const lockKey = `${target}:${sid}`;
+      const enqueuedEpoch = deliveryStore.getInterruptEpoch(lockKey);
       result = await deliveryStore.executeWithIdempotency({
         scopeKey: `steer:${target}:${sid}`,
         idempotencyKey: idemKey,
-        lockKey: `${target}:${sid}`,
+        lockKey,
         fn: async () => {
+          if (deliveryStore.getInterruptEpoch(lockKey) !== enqueuedEpoch) {
+            throw new Error(`agent_steer aborted because ${target} session ${sid} was interrupted while queued.`);
+          }
           const out = await adapter.steer({ ...args, session_id: sid, prompt: taggedPrompt });
           return { ...out, caller: normCaller, hop };
         },
@@ -173,6 +186,7 @@ export function createAgentMeshServer(options = {}) {
     } else if (name === 'agent_interrupt') {
       // Interrupt intentionally bypasses the per-session write queue so emergency stops never block behind sends.
       const sid = assertValidSessionId(args.session_id);
+      deliveryStore.bumpInterruptEpoch(`${target}:${sid}`);
       result = await adapter.interrupt({ ...args, session_id: sid });
     } else if (name === 'agent_wait') {
       const sid = assertValidSessionId(args.session_id);

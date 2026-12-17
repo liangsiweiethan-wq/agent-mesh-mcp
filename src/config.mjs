@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { clampInt, VALID_CALLERS } from './guards.mjs';
 
-export const PACKAGE_VERSION = '0.2.0';
+export const PACKAGE_VERSION = '0.3.0';
 const DEFAULT_SIBLING_CONFIG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'config.json');
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -17,6 +17,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   codexBin: '',
   agyBin: 'agy',
   agyAppDataDir: '~/.gemini/antigravity',
+  agyCliDataDir: '~/.gemini/antigravity-cli',
   defaultWaitSec: 45,
   maxWaitSec: 120,
   rpcTimeoutMs: 20000,
@@ -115,6 +116,7 @@ export function loadConfig({
   if (env.AGENT_MESH_CODEX_BIN) envCfg.codexBin = env.AGENT_MESH_CODEX_BIN;
   if (env.AGENT_MESH_AGY_BIN) envCfg.agyBin = env.AGENT_MESH_AGY_BIN;
   if (env.AGENT_MESH_AGY_DATA_DIR) envCfg.agyAppDataDir = env.AGENT_MESH_AGY_DATA_DIR;
+  if (env.AGENT_MESH_AGY_CLI_DATA_DIR !== undefined) envCfg.agyCliDataDir = env.AGENT_MESH_AGY_CLI_DATA_DIR;
   if (env.AGENT_MESH_REDACT_PORTS) envCfg.redactLoopbackPorts = parsePortList(env.AGENT_MESH_REDACT_PORTS);
 
   const cleanOverrides = {};
@@ -142,6 +144,7 @@ export function loadConfig({
     codexBin: expandHomePath(merged.codexBin, home),
     agyBin: resolveExecutable(merged.agyBin, '.local/bin/agy', home),
     agyAppDataDir: expandHomePath(merged.agyAppDataDir, home),
+    agyCliDataDir: expandHomePath(merged.agyCliDataDir, home),
     defaultWaitSec,
     maxWaitSec,
     rpcTimeoutMs: clampInt(merged.rpcTimeoutMs, DEFAULT_CONFIG.rpcTimeoutMs, 2000, 120000),

@@ -4,6 +4,14 @@ export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = 
   const queues = new Map();
   const completed = new Map();
   const inflight = new Map();
+  const interruptEpochs = new Map();
+
+  const getInterruptEpoch = (lockKey) => interruptEpochs.get(lockKey) || 0;
+  const bumpInterruptEpoch = (lockKey) => {
+    const next = getInterruptEpoch(lockKey) + 1;
+    interruptEpochs.set(lockKey, next);
+    return next;
+  };
 
   function pruneExpired() {
     const now = nowFn();
@@ -78,6 +86,8 @@ export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = 
   return {
     runSerialized,
     executeWithIdempotency,
+    getInterruptEpoch,
+    bumpInterruptEpoch,
     size: () => completed.size,
   };
 }

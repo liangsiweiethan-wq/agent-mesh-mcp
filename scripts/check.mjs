@@ -137,6 +137,7 @@ export async function runCheck({
       ['codexBin', JSON.stringify(d.codexBin)],
       ['agyBin', JSON.stringify(d.agyBin)],
       ['agyAppDataDir', JSON.stringify(d.agyAppDataDir)],
+      ['agyCliDataDir', JSON.stringify(d.agyCliDataDir)],
       ['defaultWaitSec', String(d.defaultWaitSec)],
       ['maxWaitSec', String(d.maxWaitSec)],
       ['rpcTimeoutMs', String(d.rpcTimeoutMs)],
