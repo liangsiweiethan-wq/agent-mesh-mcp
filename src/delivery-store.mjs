@@ -39,6 +39,7 @@ export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = 
     if (deliveryId) {
       const cached = completed.get(deliveryId);
       if (cached && nowFn() <= cached.expiresAt) {
+        cached.expiresAt = Math.max(cached.expiresAt, nowFn() + effectiveTtl);
         return { ...cached.result, delivery_id: cached.receiptId, deduplicated: true };
       }
       const pending = inflight.get(deliveryId);

@@ -15,17 +15,9 @@ import { lookupConversationWorkspace, readRecentTranscriptSteps, resolveProjectI
 
 export { callConversationService, discoverAntigravityDesktop };
 
-function isChildExited(child) {
-  return (
-    !child ||
-    (child.exitCode !== null && child.exitCode !== undefined) ||
-    (child.signalCode !== null && child.signalCode !== undefined)
-  );
-}
-
-function isJobAlive(job) {
-  return Boolean(job && !job.exited && !isChildExited(job.child));
-}
+const isChildExited = (child) =>
+  !child || (child.exitCode !== null && child.exitCode !== undefined) || (child.signalCode !== null && child.signalCode !== undefined);
+const isJobAlive = (job) => Boolean(job && !job.exited && !isChildExited(job.child));
 
 function terminateChild(child) {
   if (isChildExited(child)) return;
@@ -35,11 +27,8 @@ function terminateChild(child) {
     return;
   }
   const killTimer = setTimeout(() => {
-    if (isChildExited(child)) return;
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // already exited
+    if (!isChildExited(child)) {
+      try { child.kill('SIGKILL'); } catch {}
     }
   }, 2000);
   killTimer.unref?.();
@@ -190,13 +179,16 @@ export function createAgyDesktopAdapter({
 
     dispose() {
       disposed = true;
+      const alive = [];
       for (const job of activeCliJobs.values()) {
         if (isJobAlive(job)) {
           job.cancelRequested = true;
-          terminateChild(job.child);
+          alive.push(job);
         }
       }
       activeCliJobs.clear();
+      if (alive.length === 0) return Promise.resolve();
+      return Promise.allSettled(alive.map((job) => terminateChildAndWait(job, cancelTimeoutMs))).then(() => undefined);
     },
 
     async list({ cwd, limit = 15, include_archived = false } = {}) {

@@ -96,6 +96,7 @@ test('P1-2 & P2-5: bin/codex-desktop-shared uses real kernel argv matching and p
     '  "wrong_port": match_shared_app_server(bin_path, [bin_path, "app-server", "--listen", "ws://127.0.0.1:45910"]),',
     '  "after_double_dash": match_shared_app_server(bin_path, [bin_path, "app-server", "--", "--listen", ws_url]),',
     '  "wrong_bin": match_shared_app_server("/usr/local/bin/other", ["/usr/local/bin/other", "app-server", "--listen", ws_url]),',
+    '  "spoofed_argv0": match_shared_app_server("/usr/local/bin/other", [bin_path, "app-server", "--listen", ws_url]),',
     '}',
     'print(json.dumps(res))',
   ].join('\n');
@@ -108,6 +109,7 @@ test('P1-2 & P2-5: bin/codex-desktop-shared uses real kernel argv matching and p
   assert.equal(parsed.wrong_port, false);
   assert.equal(parsed.after_double_dash, false);
   assert.equal(parsed.wrong_bin, false);
+  assert.equal(parsed.spoofed_argv0, false);
   assert.match(scriptSrc, /if not dir_existed or os\.path\.abspath\(log_dir\) == os\.path\.abspath\(default_state_dir\):/);
 });
 
@@ -136,12 +138,17 @@ test('P2-1, P2-4 & Claude P2-1/P2-3: wait preserves idempotency TTL, invalid par
   const badArrParams = await server.handleRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: ['x'] });
   assert.equal(badArrParams.error.code, -32602);
 
-  // Serialized JSON secrets inside strings are scrubbed
-  const scrubbed = scrubText('{"csrfToken":"raw-secret-123","apiKey":"raw-api-456","ok":true}');
-  assert.doesNotMatch(scrubbed, /raw-secret-123/);
-  assert.doesNotMatch(scrubbed, /raw-api-456/);
+  // Serialized JSON secrets inside strings are scrubbed (including secret/token and escaped quotes)
+  const scrubbed = scrubText('{"csrfToken":"raw-secret-123","apiKey":"raw-api-456","secret":"s1","token":"t1","password":"a\\"tail-leak","ok":true}');
+  assert.doesNotMatch(scrubbed, /raw-secret-123|raw-api-456|s1|t1|tail-leak/);
 
-  // Send with wait_sec > 0 caches receipt with extended TTL and deduplicates retry
+  // Send with wait_sec=0 then retry with wait_sec=15 extends cached TTL and deduplicates further retries
+  const r0 = await server.handleRequest({
+    jsonrpc: '2.0',
+    id: 30,
+    method: 'tools/call',
+    params: { name: 'agent_send', arguments: { target: 'codex', session_id: 'th-1', prompt: 'go', wait_sec: 0, idempotency_key: 'k-ttl' } },
+  });
   const r1 = await server.handleRequest({
     jsonrpc: '2.0',
     id: 3,
@@ -156,14 +163,38 @@ test('P2-1, P2-4 & Claude P2-1/P2-3: wait preserves idempotency TTL, invalid par
   });
   assert.equal(sends, 1);
   assert.equal(JSON.parse(r2.result.content[0].text).deduplicated, true);
+  assert.equal(JSON.parse(r0.result.content[0].text).delivery_id, JSON.parse(r1.result.content[0].text).delivery_id);
   assert.equal(JSON.parse(r1.result.content[0].text).delivery_id, JSON.parse(r2.result.content[0].text).delivery_id);
 
-  // Immediate shutdown (SIGINT/SIGTERM) resolves closePromise without waiting on slow inflight wait
+  // Signal shutdown stops waiting on RPCs immediately AND awaits bounded SIGTERM -> SIGKILL child cleanup
+  const sigs = [];
+  const stubbornChild = Object.assign(new EventEmitter(), {
+    pid: 33333,
+    exitCode: null,
+    signalCode: null,
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill(sig) {
+      sigs.push(sig);
+      if (sig === 'SIGKILL') {
+        this.signalCode = 'SIGKILL';
+        this.emit('exit', null, 'SIGKILL');
+      }
+    },
+  });
+  const agyAdapter = createAgyDesktopAdapter({
+    cancelTimeoutMs: 100,
+    discoverImpl: () => ({ hostname: '127.0.0.1', port: 44444, csrfToken: 'tok' }),
+    spawnImpl: () => stubbornChild,
+    rpcImpl: async (_s, _m, body) => ({ conversation: { id: body.conversationId, state: { runState: 'RUN_STATE_IDLE' } } }),
+  });
+  await agyAdapter.send({ session_id: 'conv-sig', prompt: 'run' });
+
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   let neverResolveWait = false;
   const sigServer = createAgentMeshServer({
-    caller: 'agy',
+    caller: 'codex',
     defaultConfigPath: '',
     stdin,
     stdout,
@@ -175,7 +206,7 @@ test('P2-1, P2-4 & Claude P2-1/P2-3: wait preserves idempotency TTL, invalid par
         },
       },
       codex: {},
-      agy: {},
+      agy: agyAdapter,
     },
   });
   const rt = sigServer.start();
@@ -185,7 +216,8 @@ test('P2-1, P2-4 & Claude P2-1/P2-3: wait preserves idempotency TTL, invalid par
   const t0 = Date.now();
   rt.shutdown();
   await rt.closePromise;
-  assert.ok(Date.now() - t0 < 200, 'shutdown() must resolve closePromise promptly');
+  assert.ok(Date.now() - t0 < 300, 'shutdown() must complete bounded disposal without waiting on inflight wait RPC');
+  assert.deepEqual(sigs, ['SIGTERM', 'SIGKILL'], 'shutdown() must escalate to SIGKILL before resolving closePromise');
 });
 
 test('P2-2, P2-3, P2-4 & P2-6: codex expected_turn_id priority, agy invalid-JSON zero leak, strict WS close frames, and APFS case overlap', async () => {

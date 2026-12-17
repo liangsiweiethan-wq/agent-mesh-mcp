@@ -267,14 +267,19 @@ export function createAgentMeshServer(options = {}) {
     return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
 
+  let disposePromise = null;
   function disposeAdapters() {
-    for (const adapter of Object.values(registry)) {
-      try {
-        adapter?.dispose?.();
-      } catch {
-        // ignore dispose errors
-      }
-    }
+    if (disposePromise) return disposePromise;
+    disposePromise = Promise.allSettled(
+      Object.values(registry).map((adapter) => {
+        try {
+          return adapter?.dispose?.();
+        } catch {
+          return undefined;
+        }
+      }),
+    ).then(() => undefined);
+    return disposePromise;
   }
 
   function start() {
@@ -293,14 +298,12 @@ export function createAgentMeshServer(options = {}) {
       rl.close();
       if (immediate) {
         aborted = true;
-        disposeAdapters();
-        resolveClose();
+        disposeAdapters().finally(() => resolveClose());
         return;
       }
-      Promise.allSettled([...inflight]).finally(() => {
-        disposeAdapters();
-        resolveClose();
-      });
+      Promise.allSettled([...inflight])
+        .then(() => disposeAdapters())
+        .finally(() => resolveClose());
     };
 
     rl.on('line', (line) => {

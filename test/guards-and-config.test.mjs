@@ -165,7 +165,34 @@ test('delivery store serializes writes per lock key and deduplicates idempotency
   assert.equal(execCount, 1);
   assert.equal(cached.deduplicated, true);
 
+  // Retrying with a longer minTtlMs extends cached expiration past base TTL
+  const extended = await store.executeWithIdempotency({
+    scopeKey: 'send:codex:th-1',
+    idempotencyKey: 'req-1',
+    lockKey: 'codex:th-1',
+    minTtlMs: 12000,
+    fn: async () => {
+      execCount += 1;
+      return { session_id: 'th-1', shouldNotRun: true };
+    },
+  });
+  assert.equal(execCount, 1);
+  assert.equal(extended.deduplicated, true);
+
   now += 6000;
+  const stillCached = await store.executeWithIdempotency({
+    scopeKey: 'send:codex:th-1',
+    idempotencyKey: 'req-1',
+    lockKey: 'codex:th-1',
+    fn: async () => {
+      execCount += 1;
+      return { session_id: 'th-1', shouldNotRun: true };
+    },
+  });
+  assert.equal(execCount, 1);
+  assert.equal(stillCached.deduplicated, true);
+
+  now += 7000;
   const afterTtl = await store.executeWithIdempotency({
     scopeKey: 'send:codex:th-1',
     idempotencyKey: 'req-1',

@@ -140,30 +140,21 @@ def read_pid_argv(pid):
             try:
                 exec_path = os.readlink(f"/proc/{pid}/exe")
             except OSError:
-                exec_path = parts[0]
+                return None
             return exec_path, parts
         except OSError:
             return None
     return None
 
 def match_shared_app_server(exec_path, argv):
-    if not argv:
+    if not exec_path or not argv:
         return False
     expected = {bin_path, bin_real}
-    exe_ok = False
-    for cand in (exec_path, argv[0]):
-        if not cand:
-            continue
-        if cand in expected:
-            exe_ok = True
-            break
-        try:
-            if os.path.realpath(cand) in expected:
-                exe_ok = True
-                break
-        except OSError:
-            pass
-    if not exe_ok:
+    try:
+        exec_real = os.path.realpath(exec_path)
+    except OSError:
+        return False
+    if exec_path not in expected and exec_real not in expected:
         return False
     idx = 1
     while idx < len(argv):
