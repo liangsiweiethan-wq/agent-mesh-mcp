@@ -117,8 +117,8 @@ export function callConversationService(server, method, body = {}, { timeoutMs =
           }
           try {
             finish(null, text.trim() ? JSON.parse(text) : {});
-          } catch (e) {
-            finish(new Error(`ConversationService.${method} invalid JSON: ${e.message}`));
+          } catch {
+            finish(new Error(`ConversationService.${method} returned invalid JSON`));
           }
         });
         res.on('error', (e) => finish(e));

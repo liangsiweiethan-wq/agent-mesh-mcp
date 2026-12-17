@@ -22,6 +22,7 @@ const BASE_SENSITIVE_PATTERNS = [
   new RegExp('\\b' + 'AI' + 'za[A-Za-z0-9_-]{20,}', 'g'),
   new RegExp('\\b' + 'Bea' + 'rer\\s+[A-Za-z0-9._-]{16,}', 'gi'),
   /x-antigravity-csrf-token\s*[:=]\s*[^\s"'`]+/gi,
+  /"(?:csrfToken|x-antigravity-csrf-token|apiKey|api_key|accessToken|access_token|refreshToken|refresh_token|authorization|clientSecret|client_secret|password|privateKey|private_key)"\s*:\s*"[^"]*"/gi,
   new RegExp('-----BEGIN (?:[A-Z0-9 ]+ )?' + 'PRIVATE KEY-----[\\s\\S]{0,4096}?-----END (?:[A-Z0-9 ]+ )?' + 'PRIVATE KEY-----', 'g'),
 ];
 

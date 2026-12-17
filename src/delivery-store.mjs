@@ -8,7 +8,7 @@ export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = 
   function pruneExpired() {
     const now = nowFn();
     for (const [k, entry] of completed.entries()) {
-      if (now - entry.storedAt > ttlMs) completed.delete(k);
+      if (now > entry.expiresAt) completed.delete(k);
     }
     while (completed.size > maxEntries) {
       const oldestKey = completed.keys().next().value;
@@ -31,13 +31,14 @@ export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = 
     return next;
   }
 
-  async function executeWithIdempotency({ scopeKey, idempotencyKey, lockKey, fn }) {
+  async function executeWithIdempotency({ scopeKey, idempotencyKey, lockKey, minTtlMs = 0, fn }) {
     pruneExpired();
     const deliveryId = idempotencyKey ? `${scopeKey}:${idempotencyKey}` : null;
+    const effectiveTtl = Math.max(ttlMs, Number.isFinite(minTtlMs) ? minTtlMs : 0);
 
     if (deliveryId) {
       const cached = completed.get(deliveryId);
-      if (cached && nowFn() - cached.storedAt <= ttlMs) {
+      if (cached && nowFn() <= cached.expiresAt) {
         return { ...cached.result, delivery_id: cached.receiptId, deduplicated: true };
       }
       const pending = inflight.get(deliveryId);
@@ -55,7 +56,8 @@ export function createDeliveryStore({ ttlMs = 300000, maxEntries = 500, nowFn = 
       const res = await fn();
       const enriched = { ...res, delivery_id: receiptId };
       if (deliveryId) {
-        completed.set(deliveryId, { receiptId, result: enriched, storedAt: nowFn() });
+        const now = nowFn();
+        completed.set(deliveryId, { receiptId, result: enriched, storedAt: now, expiresAt: now + effectiveTtl });
         pruneExpired();
       }
       return enriched;

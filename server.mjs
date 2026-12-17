@@ -93,8 +93,13 @@ if (isMainModule()) {
 
   const server = createAgentMeshServer(opts);
   const runtime = server.start();
+  let signalExit = false;
   for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.on(sig, () => runtime.shutdown());
+    process.on(sig, () => {
+      signalExit = true;
+      runtime.shutdown();
+    });
   }
   await runtime.closePromise;
+  if (signalExit) process.exit(0);
 }

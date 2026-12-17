@@ -36,6 +36,7 @@ const lstatOrNull = (p) => {
 };
 
 const normCmp = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+const realpathNative = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
 
 function resolveCanonical(p) {
   const abs = resolve(p);
@@ -43,7 +44,7 @@ function resolveCanonical(p) {
   let cur = abs;
   while (true) {
     try {
-      const real = realpathSync(cur);
+      const real = realpathNative(cur);
       return suffix.length ? join(real, ...suffix.reverse()) : real;
     } catch (err) {
       if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') throw err;

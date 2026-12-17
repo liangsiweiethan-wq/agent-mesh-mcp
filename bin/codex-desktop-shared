@@ -89,16 +89,111 @@ fi
 
 if [ "$MODE" = "restart-all" ]; then
   /usr/bin/python3 - "$CODEX_BUNDLED" "$WS_URL" <<'PY'
-import os, shlex, signal, subprocess, sys, time
+import ctypes, os, signal, subprocess, sys, time
 
 bin_path, ws_url = sys.argv[1], sys.argv[2]
 bin_real = os.path.realpath(bin_path)
 my_uid = os.getuid()
-out = subprocess.run(["ps", "-axo", "uid=,pid=,command="], capture_output=True, text=True, check=False).stdout
+
+def read_pid_argv(pid):
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        ctl_kern, kern_procargs2, kern_argmax = 1, 49, 8
+        argmax = ctypes.c_int(0)
+        sz = ctypes.c_size_t(ctypes.sizeof(argmax))
+        mib_max = (ctypes.c_int * 2)(ctl_kern, kern_argmax)
+        if libc.sysctl(mib_max, 2, ctypes.byref(argmax), ctypes.byref(sz), None, 0) != 0:
+            argmax = ctypes.c_int(262144)
+        buf_len = ctypes.c_size_t(max(4096, argmax.value))
+        buf = ctypes.create_string_buffer(buf_len.value)
+        mib = (ctypes.c_int * 3)(ctl_kern, kern_procargs2, int(pid))
+        if libc.sysctl(mib, 3, buf, ctypes.byref(buf_len), None, 0) != 0:
+            return None
+        raw = buf.raw[:buf_len.value]
+        if len(raw) < 4:
+            return None
+        argc = int.from_bytes(raw[:4], sys.byteorder, signed=True)
+        if argc <= 0 or argc > 4096:
+            return None
+        nul = raw.find(b"\x00", 4)
+        if nul == -1:
+            return None
+        exec_path = raw[4:nul].decode("utf-8", errors="replace")
+        idx = nul
+        while idx < len(raw) and raw[idx] == 0:
+            idx += 1
+        argv = []
+        for _ in range(argc):
+            end = raw.find(b"\x00", idx)
+            if end == -1:
+                return None
+            argv.append(raw[idx:end].decode("utf-8", errors="replace"))
+            idx = end + 1
+        return exec_path, argv
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                raw = fh.read()
+            parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+            if not parts:
+                return None
+            try:
+                exec_path = os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                exec_path = parts[0]
+            return exec_path, parts
+        except OSError:
+            return None
+    return None
+
+def match_shared_app_server(exec_path, argv):
+    if not argv:
+        return False
+    expected = {bin_path, bin_real}
+    exe_ok = False
+    for cand in (exec_path, argv[0]):
+        if not cand:
+            continue
+        if cand in expected:
+            exe_ok = True
+            break
+        try:
+            if os.path.realpath(cand) in expected:
+                exe_ok = True
+                break
+        except OSError:
+            pass
+    if not exe_ok:
+        return False
+    idx = 1
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in ("-c", "--config"):
+            idx += 2
+            continue
+        if tok.startswith("-c=") or tok.startswith("--config="):
+            idx += 1
+            continue
+        if tok == "--" or tok.startswith("-"):
+            return False
+        break
+    if idx >= len(argv) or argv[idx] != "app-server":
+        return False
+    rest = argv[idx + 1:]
+    for i, tok in enumerate(rest):
+        if tok == "--":
+            break
+        if tok == "--listen" and i + 1 < len(rest) and rest[i + 1] == ws_url:
+            return True
+        if tok == f"--listen={ws_url}":
+            return True
+    return False
+
+out = subprocess.run(["ps", "-axo", "uid=,pid="], capture_output=True, text=True, check=False).stdout
 pids = []
 for line in out.splitlines():
-    parts = line.strip().split(None, 2)
-    if len(parts) != 3:
+    parts = line.strip().split()
+    if len(parts) != 2:
         continue
     try:
         uid = int(parts[0])
@@ -107,26 +202,8 @@ for line in out.splitlines():
         continue
     if uid != my_uid or pid == os.getpid():
         continue
-    cmd = parts[2]
-    matched_prefix = None
-    for prefix in (bin_path, bin_real):
-        if cmd == prefix or cmd.startswith(prefix + " "):
-            matched_prefix = prefix
-            break
-    if matched_prefix is None:
-        continue
-    tail = cmd[len(matched_prefix):]
-    try:
-        tokens = shlex.split(tail)
-    except ValueError:
-        tokens = tail.split()
-    has_subcmd = "app-server" in tokens
-    has_listen = any(
-        (tok == "--listen" and idx + 1 < len(tokens) and tokens[idx + 1] == ws_url)
-        or tok == f"--listen={ws_url}"
-        for idx, tok in enumerate(tokens)
-    )
-    if has_subcmd and has_listen:
+    info = read_pid_argv(pid)
+    if info and match_shared_app_server(info[0], info[1]):
         pids.append(pid)
 for pid in pids:
     try:
@@ -150,17 +227,20 @@ PY
 fi
 
 if ! server_listening; then
-  /usr/bin/python3 - "$CODEX_BUNDLED" "$WS_URL" "$LOG_FILE" "$NO_PROXY_VAL" <<'PY'
+  /usr/bin/python3 - "$CODEX_BUNDLED" "$WS_URL" "$LOG_FILE" "$NO_PROXY_VAL" "$STATE_DIR" <<'PY'
 import os, stat, subprocess, sys
 
-bin_path, ws_url, log_path, no_proxy_val = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+bin_path, ws_url, log_path, no_proxy_val, default_state_dir = sys.argv[1:6]
 max_log_bytes = 2 * 1024 * 1024
 log_dir = os.path.dirname(os.path.abspath(log_path))
-os.makedirs(log_dir, mode=0o700, exist_ok=True)
-try:
-    os.chmod(log_dir, 0o700)
-except OSError:
-    pass
+dir_existed = os.path.exists(log_dir)
+if not dir_existed:
+    os.makedirs(log_dir, mode=0o700, exist_ok=True)
+if not dir_existed or os.path.abspath(log_dir) == os.path.abspath(default_state_dir):
+    try:
+        os.chmod(log_dir, 0o700)
+    except OSError:
+        pass
 
 def open_safe_log(path):
     if os.path.lexists(path) and os.path.islink(path):
@@ -236,15 +316,16 @@ fi
 
 if printf '%s\n' "$desk_info" | /usr/bin/grep -q '^state=running'; then
   /usr/bin/osascript -e 'tell application "ChatGPT" to quit' >/dev/null 2>&1 || true
+  my_uid="$(id -u)"
   j=0
   while [ "$j" -lt 25 ]; do
-    if ! /usr/bin/pgrep -f '/Applications/ChatGPT\.app/Contents/MacOS/ChatGPT' >/dev/null 2>&1; then
+    if ! /usr/bin/pgrep -u "$my_uid" -f '/Applications/ChatGPT\.app/Contents/MacOS/ChatGPT' >/dev/null 2>&1; then
       break
     fi
     sleep 0.3
     j=$((j + 1))
   done
-  if /usr/bin/pgrep -f '/Applications/ChatGPT\.app/Contents/MacOS/ChatGPT' >/dev/null 2>&1; then
+  if /usr/bin/pgrep -u "$my_uid" -f '/Applications/ChatGPT\.app/Contents/MacOS/ChatGPT' >/dev/null 2>&1; then
     echo "ERROR: ChatGPT.app did not exit within timeout; aborting relaunch to avoid stale env" >&2
     exit 1
   fi

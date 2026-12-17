@@ -33,7 +33,7 @@ Built strictly on Node.js `>= 24.0.0` built-in modules (`node:http`, `node:sqlit
 | :--- | :--- | :--- | :--- |
 | `agent_list` | `ccdt sessions --all` | `thread/list` | `ListConversations` + `cwd -> projectId` |
 | `agent_read` | `status` + `logs` + `git diff --stat` | `thread/read` + `turns/list` + `git diff --stat` | `GetConversation` + tail `transcript.jsonl` + `git diff --stat` |
-| `agent_send` | `ccdt -p --bg` (new or `-r`) | `thread/start` / `resume` + `turn/start` | `CreateConversation` / idle `agy -r` |
+| `agent_send` | `ccdt -p --bg` (new or `--session`) | `thread/start` / `resume` + `turn/start` | `CreateConversation` / idle `agy -r` |
 | `agent_steer` | Native mid-turn (`ccdt tell`) | Native mid-turn (`turn/steer`, idle fallback `turn/start`) | Managed CLI cancel+resume; honest UI boundary when running |
 | `agent_interrupt` | Native stop (`ccdt stop`) | Native stop (`turn/interrupt`) | Managed CLI `SIGTERM -> SIGKILL`; honest UI notice |
 | `agent_wait` | `ccdt wait --timeout` | Polls `active_turn_id` and approval flags | Polls `runState` and managed CLI state |

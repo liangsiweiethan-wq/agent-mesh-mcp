@@ -15,14 +15,27 @@ import { lookupConversationWorkspace, readRecentTranscriptSteps, resolveProjectI
 
 export { callConversationService, discoverAntigravityDesktop };
 
+function isChildExited(child) {
+  return (
+    !child ||
+    (child.exitCode !== null && child.exitCode !== undefined) ||
+    (child.signalCode !== null && child.signalCode !== undefined)
+  );
+}
+
+function isJobAlive(job) {
+  return Boolean(job && !job.exited && !isChildExited(job.child));
+}
+
 function terminateChild(child) {
-  if (!child || child.killed) return;
+  if (isChildExited(child)) return;
   try {
     child.kill('SIGTERM');
   } catch {
     return;
   }
   const killTimer = setTimeout(() => {
+    if (isChildExited(child)) return;
     try {
       child.kill('SIGKILL');
     } catch {
@@ -32,10 +45,11 @@ function terminateChild(child) {
   killTimer.unref?.();
 }
 
-function terminateChildAndWait(child, timeoutMs = 3000) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) {
+function terminateChildAndWait(job, timeoutMs = 3000) {
+  if (!isJobAlive(job)) {
     return Promise.resolve(true);
   }
+  const child = job.child;
   return new Promise((resolve) => {
     let done = false;
     let killTimer = null;
@@ -47,28 +61,38 @@ function terminateChildAndWait(child, timeoutMs = 3000) {
       clearTimeout(waitTimer);
       child.off?.('exit', onExit);
       child.off?.('close', onExit);
-      child.off?.('error', onExit);
       resolve(exited);
     };
-    const onExit = () => finish(true);
+    const onExit = () => {
+      job.exited = true;
+      finish(true);
+    };
     child.once?.('exit', onExit);
     child.once?.('close', onExit);
-    child.once?.('error', onExit);
     try {
       child.kill('SIGTERM');
-    } catch {
-      finish(true);
-      return;
+    } catch (err) {
+      if (err?.code === 'ESRCH') {
+        job.exited = true;
+        finish(true);
+        return;
+      }
+      // Do not treat arbitrary kill errors as confirmed process exit; wait for exit or timeout.
     }
+    const sigkillDelay = Math.min(2000, Math.max(20, Math.floor(timeoutMs * 0.6)));
     killTimer = setTimeout(() => {
+      if (!isJobAlive(job)) return;
       try {
         child.kill('SIGKILL');
-      } catch {
-        // already exited
+      } catch (err) {
+        if (err?.code === 'ESRCH') {
+          job.exited = true;
+          finish(true);
+        }
       }
-    }, Math.min(2000, Math.max(200, timeoutMs - 500)));
+    }, sigkillDelay);
     killTimer.unref?.();
-    waitTimer = setTimeout(() => finish(false), timeoutMs);
+    waitTimer = setTimeout(() => finish(!isJobAlive(job)), timeoutMs);
     waitTimer.unref?.();
   });
 }
@@ -101,8 +125,10 @@ export function createAgyDesktopAdapter({
     }
     requireDesktop();
     const existing = activeCliJobs.get(session_id);
-    if (existing && existing.status === 'running') {
-      throw new Error(`An active agy resume job is already running for conversation ${session_id}. Call agent_interrupt or agent_wait first.`);
+    if (isJobAlive(existing)) {
+      throw new Error(
+        `An active agy resume job (pid=${existing.pid}) is still running or exiting for conversation ${session_id}. Wait for it to exit before launching a replacement.`,
+      );
     }
 
     const args = ['-r', session_id];
@@ -123,6 +149,8 @@ export function createAgyDesktopAdapter({
       session_id,
       pid: child.pid,
       status: 'running',
+      cancelRequested: false,
+      exited: false,
       stdout: '',
       stderr: '',
       exit_code: null,
@@ -139,13 +167,17 @@ export function createAgyDesktopAdapter({
       job.stderr = (job.stderr + c.toString('utf8')).slice(-8000);
     });
     child.on('error', (err) => {
-      job.status = 'failed';
       job.stderr += `\n${err.message}`;
-      job.finished_at = new Date().toISOString();
+      if (!child.pid) {
+        job.exited = true;
+        job.status = 'failed';
+        job.finished_at = new Date().toISOString();
+      }
     });
     child.on('exit', (code, sig) => {
+      job.exited = true;
       job.exit_code = code;
-      job.status = job.status === 'cancelled' ? 'cancelled' : code === 0 ? 'completed' : 'failed';
+      job.status = job.cancelRequested ? 'cancelled' : code === 0 ? 'completed' : 'failed';
       if (sig && job.status === 'failed') job.stderr += `\nsignal=${sig}`;
       job.finished_at = new Date().toISOString();
     });
@@ -159,8 +191,8 @@ export function createAgyDesktopAdapter({
     dispose() {
       disposed = true;
       for (const job of activeCliJobs.values()) {
-        if (job.status === 'running') {
-          job.status = 'cancelled';
+        if (isJobAlive(job)) {
+          job.cancelRequested = true;
           terminateChild(job.child);
         }
       }
@@ -182,7 +214,7 @@ export function createAgyDesktopAdapter({
         return {
           id: c.id,
           title: c.annotations?.title || c.state?.summary || '(untitled)',
-          status: cliJob?.status === 'running' ? 'running_cli_resume' : c.state?.runState || 'UNKNOWN',
+          status: isJobAlive(cliJob) ? 'running_cli_resume' : c.state?.runState || 'UNKNOWN',
           project_id: c.metadata?.projectId || null,
           tags: c.annotations?.tags || c.metadata?.tags || [],
           updated_at: c.state?.updateTime || c.metadata?.createTime || null,
@@ -207,7 +239,7 @@ export function createAgyDesktopAdapter({
         target: 'agy',
         session_id: sid,
         title: conv.annotations?.title || conv.state?.summary || '(untitled)',
-        status: cliJob?.status === 'running' ? 'running_cli_resume' : conv.state?.runState || 'UNKNOWN',
+        status: isJobAlive(cliJob) ? 'running_cli_resume' : conv.state?.runState || 'UNKNOWN',
         project_id: conv.metadata?.projectId || null,
         cwd: wsDir,
         step_count: transcript.step_count,
@@ -267,9 +299,9 @@ export function createAgyDesktopAdapter({
       const cleanPrompt = assertValidPrompt(prompt);
       const server = requireDesktop();
       const cliJob = activeCliJobs.get(sid);
-      if (cliJob && cliJob.status === 'running') {
-        cliJob.status = 'cancelled';
-        const exited = await terminateChildAndWait(cliJob.child, cancelTimeoutMs);
+      if (isJobAlive(cliJob)) {
+        cliJob.cancelRequested = true;
+        const exited = await terminateChildAndWait(cliJob, cancelTimeoutMs);
         if (!exited) {
           throw new Error(`Previous agy resume process (pid=${cliJob.pid}) did not exit within ${cancelTimeoutMs}ms; refusing concurrent resume.`);
         }
@@ -297,8 +329,8 @@ export function createAgyDesktopAdapter({
     async interrupt({ session_id } = {}) {
       const sid = assertValidSessionId(session_id);
       const cliJob = activeCliJobs.get(sid);
-      if (cliJob && cliJob.status === 'running') {
-        cliJob.status = 'cancelled';
+      if (isJobAlive(cliJob)) {
+        cliJob.cancelRequested = true;
         terminateChild(cliJob.child);
         return { target: 'agy', session_id: sid, interrupted: true, mode: 'cli_sigterm', pid: cliJob.pid };
       }
@@ -329,7 +361,7 @@ export function createAgyDesktopAdapter({
         const cliJob = activeCliJobs.get(sid);
         const res = await rpcImpl(server, 'GetConversation', { conversationId: sid });
         const runState = res?.conversation?.state?.runState || 'UNKNOWN';
-        const cliRunning = cliJob && cliJob.status === 'running';
+        const cliRunning = isJobAlive(cliJob);
 
         if (!cliRunning && runState !== 'RUN_STATE_RUNNING') {
           const snapshot = await this.read({ session_id: sid, last_n: 4, include_git_stat: false, max_chars: 6000 });

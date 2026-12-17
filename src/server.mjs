@@ -122,6 +122,7 @@ export function createAgentMeshServer(options = {}) {
         scopeKey: `send:${target}:${sid || 'new'}`,
         idempotencyKey: idemKey,
         lockKey: `${target}:${sid || 'create'}`,
+        minTtlMs: waitSec > 0 ? cfg.idempotencyTtlMs + waitSec * 1000 : 0,
         fn: async () => {
           const out = await adapter.send({
             ...args,
@@ -217,6 +218,14 @@ export function createAgentMeshServer(options = {}) {
     }
     if (!hasId) return null;
 
+    if (
+      Object.hasOwn(msg, 'params') &&
+      msg.params !== undefined &&
+      (msg.params === null || typeof msg.params !== 'object' || Array.isArray(msg.params))
+    ) {
+      return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Invalid params: expected JSON object' } };
+    }
+
     const method = msg.method;
     if (method === 'initialize') {
       const reqVer = msg.params?.protocolVersion;
@@ -285,6 +294,8 @@ export function createAgentMeshServer(options = {}) {
       if (immediate) {
         aborted = true;
         disposeAdapters();
+        resolveClose();
+        return;
       }
       Promise.allSettled([...inflight]).finally(() => {
         disposeAdapters();

@@ -39,8 +39,11 @@ export function encodeWsFrame(opcode, payloadBuf) {
   return Buffer.concat([header, mask, masked]);
 }
 
-function decodeTextStrict(buf) {
-  return UTF8_FATAL.decode(buf);
+function isValidCloseCode(code) {
+  if (code < 1000 || code >= 5000) return false;
+  if (code === 1004 || code === 1005 || code === 1006 || code === 1015) return false;
+  if (code >= 1016 && code < 3000) return false;
+  return true;
 }
 
 export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000) {
@@ -219,6 +222,25 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
           buf = buf.subarray(offset + payloadLen);
 
           if (opcode === 0x8) {
+            if (payload.length === 1) {
+              failProtocol('Received WebSocket close frame with invalid 1-byte payload');
+              return;
+            }
+            if (payload.length >= 2) {
+              const code = payload.readUInt16BE(0);
+              if (!isValidCloseCode(code)) {
+                failProtocol(`Received WebSocket close frame with invalid status code ${code}`);
+                return;
+              }
+              if (payload.length > 2) {
+                try {
+                  UTF8_FATAL.decode(payload.subarray(2));
+                } catch {
+                  failProtocol('Received WebSocket close frame with invalid UTF-8 reason');
+                  return;
+                }
+              }
+            }
             try {
               socket.end(encodeWsFrame(0x8, Buffer.alloc(0)));
             } catch {
@@ -240,7 +262,7 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
             }
             if (fin) {
               try {
-                emitMessage(opcode === 0x1 ? decodeTextStrict(payload) : payload.toString('utf8'));
+                emitMessage(opcode === 0x1 ? UTF8_FATAL.decode(payload) : payload.toString('utf8'));
               } catch {
                 failProtocol('Received WebSocket text frame with invalid UTF-8');
                 return;
@@ -268,7 +290,7 @@ export function connectLoopbackWebSocket({ wsUrl, sockPath }, timeoutMs = 10000)
               fragChunks = [];
               fragBytes = 0;
               try {
-                emitMessage(origOpcode === 0x1 ? decodeTextStrict(combined) : combined.toString('utf8'));
+                emitMessage(origOpcode === 0x1 ? UTF8_FATAL.decode(combined) : combined.toString('utf8'));
               } catch {
                 failProtocol('Received fragmented WebSocket text message with invalid UTF-8');
                 return;

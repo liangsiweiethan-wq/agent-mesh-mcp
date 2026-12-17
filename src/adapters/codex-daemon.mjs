@@ -213,7 +213,7 @@ export function createCodexDaemonAdapter({
       const deadline = Date.now() + sec * 1000;
       let latest = null;
       while (true) {
-        latest = await this.read({ session_id: sid, last_n: 5, include_git_stat: false, max_chars: 6000 });
+        latest = await this.read({ session_id: sid, last_n: 10, include_git_stat: false, max_chars: 10000 });
         const turns = Array.isArray(latest.recent_turns) ? latest.recent_turns : [];
         const waitingInput =
           Array.isArray(latest.active_flags) &&
@@ -221,11 +221,11 @@ export function createCodexDaemonAdapter({
 
         if (expectedTurnId) {
           const matchedTurn = turns.find((t) => t?.id === expectedTurnId);
-          if (waitingInput) {
-            return { ...latest, state: 'awaiting_input' };
-          }
           if (matchedTurn && matchedTurn.status !== 'inProgress') {
             return { ...latest, state: matchedTurn.status || latest.status };
+          }
+          if (waitingInput && (!latest.active_turn_id || latest.active_turn_id === expectedTurnId)) {
+            return { ...latest, state: 'awaiting_input' };
           }
         } else {
           const lastTurn = turns[turns.length - 1];

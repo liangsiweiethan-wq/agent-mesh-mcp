@@ -95,15 +95,21 @@ test('server.mjs launches via spaced path and symlink, auto-loads sibling config
     const vLink = execFileSync(process.execPath, [binLink, '--version'], { encoding: 'utf8' }).trim();
     assert.equal(vLink, vDirect);
 
-    // Sibling config.json (maxHops: 1) is auto-loaded and piped stdin EOF drains full response
-    fs.writeFileSync(path.join(targetDir, 'config.json'), JSON.stringify({ caller: 'claude', maxHops: 1 }), 'utf8');
+    // Sibling config.json (maxHops: 1) is auto-loaded and piped stdin EOF drains full response.
+    // Isolate all AGENT_MESH_* env vars and disable real Codex endpoints so tests never touch live daemons.
+    fs.writeFileSync(
+      path.join(targetDir, 'config.json'),
+      JSON.stringify({ caller: 'claude', maxHops: 1, codexWsUrl: '', codexSockPath: '' }),
+      'utf8',
+    );
+    const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('AGENT_MESH_')));
     const req = JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
       params: { name: 'agent_send', arguments: { target: 'codex', prompt: '[agent-mesh caller=codex hop=1]\nping' } },
     });
-    const out = execFileSync(process.execPath, [binLink], { input: `${req}\n`, encoding: 'utf8' }).trim();
+    const out = execFileSync(process.execPath, [binLink], { input: `${req}\n`, env: cleanEnv, encoding: 'utf8' }).trim();
     const parsed = JSON.parse(out);
     assert.equal(parsed.result.isError, true);
     assert.match(parsed.result.content[0].text, /Blocked nested relay loop/);

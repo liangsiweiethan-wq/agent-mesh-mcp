@@ -33,7 +33,7 @@
 | :--- | :--- | :--- | :--- |
 | `agent_list` | `ccdt sessions --all` | `thread/list` | `ListConversations` + `cwd -> projectId` |
 | `agent_read` | `status` + `logs` + `git diff --stat` | `thread/read` + `turns/list` + `git diff --stat` | `GetConversation` + `transcript.jsonl` 尾读 + `git diff --stat` |
-| `agent_send` | `ccdt -p --bg`（新建或 `-r`） | `thread/start` / `resume` + `turn/start` | `CreateConversation` / 空闲 `agy -r` |
+| `agent_send` | `ccdt -p --bg`（新建或 `--session`） | `thread/start` / `resume` + `turn/start` | `CreateConversation` / 空闲 `agy -r` |
 | `agent_steer` | 原生盘中插话（`ccdt tell`） | 原生盘中插话（`turn/steer`，空闲回退 `turn/start`） | 受管 CLI 取消续派；UI 运行中诚实返回边界 |
 | `agent_interrupt` | 原生急停（`ccdt stop`） | 原生急停（`turn/interrupt`） | 受管 CLI `SIGTERM -> SIGKILL`；UI 运行中返回提示 |
 | `agent_wait` | `ccdt wait --timeout` | 轮询 `active_turn_id` 与审批标记 | 轮询 `runState` 与受管 CLI 状态 |
