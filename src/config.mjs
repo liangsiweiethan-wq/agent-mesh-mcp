@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { clampInt, VALID_CALLERS } from './guards.mjs';
 
-export const PACKAGE_VERSION = '0.3.0';
+export const PACKAGE_VERSION = '0.3.1';
 const DEFAULT_SIBLING_CONFIG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'config.json');
 
 export const DEFAULT_CONFIG = Object.freeze({

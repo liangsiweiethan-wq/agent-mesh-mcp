@@ -2,6 +2,13 @@
 
 All notable changes to `agent-mesh-mcp` are documented in this file.
 
+## [0.3.1] - 2026-12-19
+
+### Fixed
+- Unwrap `{ turnId, item, startedAtMs, completedAtMs }` envelopes returned by Codex `thread/items/list` in `src/adapters/codex-rpc.mjs` so active and interrupted turns no longer collapse into `{ type: "unknown", status: null }`.
+- Always fetch live `thread/items/list` details for `inProgress` Codex turns (even when `itemsView: "summary"` already contains a `userMessage`), while preserving the initiating `userMessage` when pushed out of the latest item window and enforcing `max_chars` within a single verbose turn.
+- Added structured summaries for Codex `mcpToolCall`, `sleep` (`duration_ms`), `webSearch`, `collabAgentToolCall`, `contextCompaction`, `agentMessage.phase`, and active `reasoning` (`inProgress`) items.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
