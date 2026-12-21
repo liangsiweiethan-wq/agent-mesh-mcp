@@ -2,6 +2,17 @@
 
 All notable changes to `agent-mesh-mcp` are documented in this file.
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- **7-Way Bidirectional Orchestration**: Extended supported targets and callers from 3 (`claude`, `codex`, `agy`) to 7 (`claude`, `codex`, `agy`, `dsh`, `pi`, `zcode`, `kimicode`) across all 7 existing MCP tools without breaking tool names.
+- **DeepSeek Harness (`dsh`) adapter** (`src/adapters/dsh-store.mjs`, `src/adapters/dsh-adapter.mjs`): Read-only SQLite queries against `~/.dsh/session-index.sqlite` (`persisted_sessions` / `persisted_docs`), `session.lock` fail-closed occupancy checks, and headless dispatch via `dsh --profile <headlessProfile> --json --approval-policy never -` over stdin.
+- **Pi Coding Agent (`pi`) adapter** (`src/adapters/pi-store.mjs`, `src/adapters/pi-rpc.mjs`, `src/adapters/pi-adapter.mjs`): Persistent `--mode rpc` child management supporting native mid-turn `steer`, `follow_up`, `abort`, and `agent_settled` waits, strict LF-only JSONL framing, plus generic `piProfiles` multi-environment support and optional `profile` parameter across all 7 tools.
+- **ZCode (`zcode`) adapter** (`src/adapters/zcode-store.mjs`, `src/adapters/zcode-adapter.mjs`): Indexed read-only queries against `~/.zcode/cli/db/db.sqlite` (`message_session_sequence_idx` / `part_session_message_sequence_idx`), live `session_runtime_presence` + PID occupancy guards, and `zcode.cjs --prompt=<text> --mode yolo --json` dispatch (64 KiB argv cap).
+- **Kimi Code (`kimicode`) adapter** (`src/adapters/kimi-store.mjs`, `src/adapters/kimi-adapter.mjs`): Read-only SQLite index queries (`session-index-v5.sqlite` `updated_at`), bounded `wire.jsonl` tail reads with `realpath` containment, `locks/sessions/<id>.lock` PID checks, and `kimi --output-format stream-json --prompt=<text>` dispatch (64 KiB argv cap).
+- **Shared CLI runner & safety utilities** (`src/adapters/cli-utils.mjs`, `src/adapters/cli-job-runner.mjs`, `src/adapters/pi-pool.mjs`): Pre-open `O_NOFOLLOW` + `fstat` read-only SQLite verification, `StringDecoder('utf8')` LF-only streaming decoder, redact-before-slice buffers, spawn-confirmed child lifecycle with `SIGTERM -> SIGKILL` graceful shutdown, pending session-ID alias resolution, interrupt-generation fencing, and idle-TTL/LRU Pi RPC pooling.
+- **New config keys, CLI flags & client templates**: Added `dsh*`, `pi*` (including `piProfiles`), `zcode*`, and `kimi*` config/env options, `--dsh-bin`/`--pi-bin`/`--zcode-bin`/`--kimi-bin` CLI flags, and generic example configs under `adapters/`.
+
 ## [0.3.1] - 2026-12-19
 
 ### Fixed

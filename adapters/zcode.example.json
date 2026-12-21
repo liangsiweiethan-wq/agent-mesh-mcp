@@ -1,0 +1,15 @@
+{
+  "mcp": {
+    "servers": {
+      "agent-mesh": {
+        "type": "stdio",
+        "command": "node",
+        "args": [
+          "/ABSOLUTE/PATH/TO/agent-mesh-mcp/server.mjs",
+          "--caller",
+          "zcode"
+        ]
+      }
+    }
+  }
+}

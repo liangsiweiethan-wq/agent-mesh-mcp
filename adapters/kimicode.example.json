@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agent-mesh": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/agent-mesh-mcp/server.mjs",
+        "--caller",
+        "kimicode"
+      ],
+      "transport": "stdio"
+    }
+  }
+}

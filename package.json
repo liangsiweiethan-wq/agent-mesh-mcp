@@ -1,7 +1,7 @@
 {
   "name": "agent-mesh-mcp",
-  "version": "0.3.1",
-  "description": "Zero-dependency 3-way local MCP bridge for real-time mutual orchestration across Claude Code (ccdt), Codex Desktop (app-server), and Google Antigravity.",
+  "version": "0.4.0",
+  "description": "Zero-dependency 7-way local MCP bridge for real-time mutual orchestration across Claude Code (ccdt), Codex Desktop (app-server), Google Antigravity, DSH, Pi, ZCode, and Kimi Code.",
   "type": "module",
   "private": true,
   "engines": {

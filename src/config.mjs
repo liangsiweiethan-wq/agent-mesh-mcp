@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { clampInt, VALID_CALLERS } from './guards.mjs';
+import { assertValidProfileName, clampInt, VALID_CALLERS } from './guards.mjs';
 
-export const PACKAGE_VERSION = '0.3.1';
+export const PACKAGE_VERSION = '0.4.0';
 const DEFAULT_SIBLING_CONFIG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'config.json');
+const FORBIDDEN_PROFILE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export const DEFAULT_CONFIG = Object.freeze({
   caller: 'manual',
@@ -18,6 +19,16 @@ export const DEFAULT_CONFIG = Object.freeze({
   agyBin: 'agy',
   agyAppDataDir: '~/.gemini/antigravity',
   agyCliDataDir: '~/.gemini/antigravity-cli',
+  dshBin: 'dsh',
+  dshDataDir: '~/.dsh',
+  dshHeadlessProfile: 'headless',
+  piBin: 'pi',
+  piAgentDir: '~/.pi/agent',
+  piProfiles: Object.freeze({}),
+  zcodeBin: '',
+  zcodeDataDir: '~/.zcode/cli',
+  kimiBin: 'kimi',
+  kimiDataDir: '~/.kimi-code',
   defaultWaitSec: 45,
   maxWaitSec: 120,
   rpcTimeoutMs: 20000,
@@ -77,7 +88,41 @@ export function resolveExecutable(configured, fallbackSubpath, home = os.homedir
     const localCandidate = path.join(home, fallbackSubpath);
     if (fs.existsSync(localCandidate)) return localCandidate;
   }
-  return expanded || path.join(home, fallbackSubpath);
+  return expanded || (fallbackSubpath ? path.join(home, fallbackSubpath) : '');
+}
+
+function normalizePiProfiles(raw, defaultBin, home) {
+  if (raw === undefined || raw === null) return {};
+  let obj = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      obj = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(`Invalid AGENT_MESH_PI_PROFILES JSON: ${err?.message || err}`);
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new Error('piProfiles must be a JSON object mapping profile names to { bin?, agentDir? }.');
+  }
+  const out = {};
+  for (const [rawName, val] of Object.entries(obj)) {
+    if (FORBIDDEN_PROFILE_KEYS.has(rawName)) {
+      throw new Error(`Forbidden piProfiles key: "${rawName}".`);
+    }
+    const name = assertValidProfileName(rawName, 'piProfiles key');
+    if (!name) {
+      throw new Error(`Invalid piProfiles key: "${rawName}".`);
+    }
+    if (!val || typeof val !== 'object' || Array.isArray(val)) {
+      throw new Error(`piProfiles["${name}"] must be an object.`);
+    }
+    const bin = val.bin ? resolveExecutable(String(val.bin), '', home) : defaultBin;
+    const agentDir = val.agentDir ? expandHomePath(String(val.agentDir), home) : '';
+    out[name] = { bin, agentDir };
+  }
+  return out;
 }
 
 function readJsonConfigFile(filePath) {
@@ -117,6 +162,16 @@ export function loadConfig({
   if (env.AGENT_MESH_AGY_BIN) envCfg.agyBin = env.AGENT_MESH_AGY_BIN;
   if (env.AGENT_MESH_AGY_DATA_DIR) envCfg.agyAppDataDir = env.AGENT_MESH_AGY_DATA_DIR;
   if (env.AGENT_MESH_AGY_CLI_DATA_DIR !== undefined) envCfg.agyCliDataDir = env.AGENT_MESH_AGY_CLI_DATA_DIR;
+  if (env.AGENT_MESH_DSH_BIN) envCfg.dshBin = env.AGENT_MESH_DSH_BIN;
+  if (env.AGENT_MESH_DSH_DATA_DIR) envCfg.dshDataDir = env.AGENT_MESH_DSH_DATA_DIR;
+  if (env.AGENT_MESH_DSH_HEADLESS_PROFILE) envCfg.dshHeadlessProfile = env.AGENT_MESH_DSH_HEADLESS_PROFILE;
+  if (env.AGENT_MESH_PI_BIN) envCfg.piBin = env.AGENT_MESH_PI_BIN;
+  if (env.AGENT_MESH_PI_AGENT_DIR) envCfg.piAgentDir = env.AGENT_MESH_PI_AGENT_DIR;
+  if (env.AGENT_MESH_PI_PROFILES !== undefined) envCfg.piProfiles = env.AGENT_MESH_PI_PROFILES;
+  if (env.AGENT_MESH_ZCODE_BIN !== undefined) envCfg.zcodeBin = env.AGENT_MESH_ZCODE_BIN;
+  if (env.AGENT_MESH_ZCODE_DATA_DIR) envCfg.zcodeDataDir = env.AGENT_MESH_ZCODE_DATA_DIR;
+  if (env.AGENT_MESH_KIMI_BIN) envCfg.kimiBin = env.AGENT_MESH_KIMI_BIN;
+  if (env.AGENT_MESH_KIMI_DATA_DIR) envCfg.kimiDataDir = env.AGENT_MESH_KIMI_DATA_DIR;
   if (env.AGENT_MESH_REDACT_PORTS) envCfg.redactLoopbackPorts = parsePortList(env.AGENT_MESH_REDACT_PORTS);
 
   const cleanOverrides = {};
@@ -133,6 +188,8 @@ export function loadConfig({
 
   const maxWaitSec = clampInt(merged.maxWaitSec, DEFAULT_CONFIG.maxWaitSec, 10, 300);
   const defaultWaitSec = clampInt(merged.defaultWaitSec, DEFAULT_CONFIG.defaultWaitSec, 5, maxWaitSec);
+  const piBin = resolveExecutable(merged.piBin, '', home) || 'pi';
+  const dshHeadlessProfile = assertValidProfileName(merged.dshHeadlessProfile, 'dshHeadlessProfile') || 'headless';
 
   return {
     caller,
@@ -145,6 +202,16 @@ export function loadConfig({
     agyBin: resolveExecutable(merged.agyBin, '.local/bin/agy', home),
     agyAppDataDir: expandHomePath(merged.agyAppDataDir, home),
     agyCliDataDir: expandHomePath(merged.agyCliDataDir, home),
+    dshBin: resolveExecutable(merged.dshBin, '.local/bin/dsh', home),
+    dshDataDir: expandHomePath(merged.dshDataDir, home),
+    dshHeadlessProfile,
+    piBin,
+    piAgentDir: expandHomePath(merged.piAgentDir, home),
+    piProfiles: normalizePiProfiles(merged.piProfiles, piBin, home),
+    zcodeBin: expandHomePath(merged.zcodeBin, home),
+    zcodeDataDir: expandHomePath(merged.zcodeDataDir, home),
+    kimiBin: resolveExecutable(merged.kimiBin, '.kimi-code/bin/kimi', home),
+    kimiDataDir: expandHomePath(merged.kimiDataDir, home),
     defaultWaitSec,
     maxWaitSec,
     rpcTimeoutMs: clampInt(merged.rpcTimeoutMs, DEFAULT_CONFIG.rpcTimeoutMs, 2000, 120000),

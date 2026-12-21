@@ -1,0 +1,14 @@
+# Add this entry under the `- insert:` list in ~/.dsh/cordis.patch.yml
+- insert:
+    - id: mcp-agent-mesh
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: agent-mesh
+        transport: stdio
+        command: node
+        args:
+          - /ABSOLUTE/PATH/TO/agent-mesh-mcp/server.mjs
+          - --caller
+          - dsh
+        startupTimeoutMs: 30000
+        toolCallTimeoutMs: 150000

@@ -6,20 +6,25 @@ export function buildToolsSchema(caller = 'manual') {
   const targetProp = {
     type: 'string',
     enum: targetEnum,
-    description: `Target desktop agent to command (${targetEnum.join(' | ')}).`,
+    description: `Target agent to command (${targetEnum.join(' | ')}).`,
+  };
+  const profileProp = {
+    type: 'string',
+    description: 'Optional named runtime profile (primarily for pi multi-profile entries configured in piProfiles; defaults to "default").',
   };
 
   return [
     {
       name: 'agent_list',
       description:
-        'List active and recent sessions on the target agent (claude via ccdt, codex via local app-server daemon, or agy via Antigravity Desktop and CLI).',
+        'List active and recent sessions on the target agent (claude, codex, agy Desktop+CLI, dsh, pi across profiles, zcode, or kimicode).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
         required: ['target'],
         properties: {
           target: targetProp,
+          profile: profileProp,
           cwd: {
             type: 'string',
             description: 'Optional workspace path filter to narrow sessions to one repository.',
@@ -40,13 +45,14 @@ export function buildToolsSchema(caller = 'manual') {
     {
       name: 'agent_read',
       description:
-        'Inspect current state, recent messages/tool actions, and optional git diff --stat of a target session (including Antigravity Desktop and CLI sessions).',
+        'Inspect current state, recent messages/tool actions, and optional git diff --stat of a target session across all 7 supported agents.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
         required: ['target', 'session_id'],
         properties: {
           target: targetProp,
+          profile: profileProp,
           session_id: {
             type: 'string',
             description: 'Target session or thread ID (from agent_list or agent_send).',
@@ -80,6 +86,7 @@ export function buildToolsSchema(caller = 'manual') {
         required: ['target', 'prompt'],
         properties: {
           target: targetProp,
+          profile: profileProp,
           prompt: {
             type: 'string',
             description: 'Task instructions or follow-up message for the target agent.',
@@ -120,13 +127,14 @@ export function buildToolsSchema(caller = 'manual') {
     {
       name: 'agent_steer',
       description:
-        'Inject mid-turn steering instructions into a running session (claude: ccdt tell; codex: turn/steer, falling back to turn/start if idle; agy: cancel+resume on tracked CLI jobs or report Desktop/CLI interactive boundary).',
+        'Inject mid-turn steering instructions into a running session (claude: ccdt tell; codex: turn/steer; pi: RPC steer; agy/dsh/zcode/kimicode: cancel+resume on managed jobs or report external active boundary).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
         required: ['target', 'session_id', 'prompt'],
         properties: {
           target: targetProp,
+          profile: profileProp,
           session_id: {
             type: 'string',
             description: 'Running session/thread ID to steer.',
@@ -149,13 +157,14 @@ export function buildToolsSchema(caller = 'manual') {
     {
       name: 'agent_interrupt',
       description:
-        'Interrupt/stop a currently running turn on the target agent (claude: ccdt stop; codex: turn/interrupt; agy: terminate tracked job).',
+        'Interrupt/stop a currently running turn on the target agent (claude: ccdt stop; codex: turn/interrupt; pi: RPC abort; agy/dsh/zcode/kimicode: terminate managed job).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
         required: ['target', 'session_id'],
         properties: {
           target: targetProp,
+          profile: profileProp,
           session_id: {
             type: 'string',
             description: 'Running session/thread ID to interrupt.',
@@ -177,6 +186,7 @@ export function buildToolsSchema(caller = 'manual') {
         required: ['target', 'session_id'],
         properties: {
           target: targetProp,
+          profile: profileProp,
           session_id: {
             type: 'string',
             description: 'Session/thread ID to wait on.',
@@ -193,13 +203,14 @@ export function buildToolsSchema(caller = 'manual') {
     {
       name: 'agent_answer',
       description:
-        'Approve, deny, or answer a pending question/request on the target session (full support on claude via ccdt approve/deny/answer; follow-up turn delivery on codex/agy).',
+        'Approve, deny, or answer a pending question/request on the target session (full support on claude via ccdt approve/deny/answer; follow-up turn delivery on other targets).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
         required: ['target', 'session_id', 'action'],
         properties: {
           target: targetProp,
+          profile: profileProp,
           session_id: {
             type: 'string',
             description: 'Session/thread ID waiting for approval or answer.',

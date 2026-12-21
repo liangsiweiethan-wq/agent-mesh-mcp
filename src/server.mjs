@@ -2,11 +2,16 @@ import readline from 'node:readline';
 import { createAgyDesktopAdapter } from './adapters/agy-desktop.mjs';
 import { createClaudeCcdtAdapter } from './adapters/claude-ccdt.mjs';
 import { createCodexDaemonAdapter } from './adapters/codex-daemon.mjs';
+import { createDshAdapter } from './adapters/dsh-adapter.mjs';
+import { createKimiAdapter } from './adapters/kimi-adapter.mjs';
+import { createPiAdapter } from './adapters/pi-adapter.mjs';
+import { createZcodeAdapter } from './adapters/zcode-adapter.mjs';
 import { loadConfig, PACKAGE_VERSION } from './config.mjs';
 import { createDeliveryStore } from './delivery-store.mjs';
 import {
   assertTargetAllowed,
   assertValidOptionalToken,
+  assertValidProfileName,
   assertValidSessionId,
   checkAndTagHop,
   clampInt,
@@ -63,31 +68,20 @@ export function createAgentMeshServer(options = {}) {
     redactLoopbackPorts: cfg.redactLoopbackPorts,
   };
 
+  const baseOpts = {
+    defaultWaitSec: cfg.defaultWaitSec,
+    maxWaitSec: cfg.maxWaitSec,
+    rpcTimeoutMs: cfg.rpcTimeoutMs,
+  };
+  const scrubbedOpts = { ...baseOpts, scrubOpts };
   const registry = adapters || {
-    claude: createClaudeCcdtAdapter({
-      ccdtBin: cfg.ccdtBin,
-      defaultServer: cfg.ccdtServer,
-      defaultWaitSec: cfg.defaultWaitSec,
-      maxWaitSec: cfg.maxWaitSec,
-      rpcTimeoutMs: cfg.rpcTimeoutMs,
-    }),
-    codex: createCodexDaemonAdapter({
-      codexBin: cfg.codexBin,
-      wsUrl: cfg.codexWsUrl,
-      sockPath: cfg.codexSockPath,
-      defaultWaitSec: cfg.defaultWaitSec,
-      maxWaitSec: cfg.maxWaitSec,
-      rpcTimeoutMs: cfg.rpcTimeoutMs,
-    }),
-    agy: createAgyDesktopAdapter({
-      appDataDir: cfg.agyAppDataDir,
-      cliDataDir: cfg.agyCliDataDir,
-      agyBin: cfg.agyBin,
-      defaultWaitSec: cfg.defaultWaitSec,
-      maxWaitSec: cfg.maxWaitSec,
-      rpcTimeoutMs: cfg.rpcTimeoutMs,
-      scrubOpts,
-    }),
+    claude: createClaudeCcdtAdapter({ ...baseOpts, ccdtBin: cfg.ccdtBin, defaultServer: cfg.ccdtServer }),
+    codex: createCodexDaemonAdapter({ ...baseOpts, codexBin: cfg.codexBin, wsUrl: cfg.codexWsUrl, sockPath: cfg.codexSockPath }),
+    agy: createAgyDesktopAdapter({ ...scrubbedOpts, appDataDir: cfg.agyAppDataDir, cliDataDir: cfg.agyCliDataDir, agyBin: cfg.agyBin }),
+    dsh: createDshAdapter({ ...scrubbedOpts, dshBin: cfg.dshBin, dataDir: cfg.dshDataDir, headlessProfile: cfg.dshHeadlessProfile }),
+    pi: createPiAdapter({ ...scrubbedOpts, piBin: cfg.piBin, agentDir: cfg.piAgentDir, piProfiles: cfg.piProfiles }),
+    zcode: createZcodeAdapter({ ...scrubbedOpts, zcodeBin: cfg.zcodeBin, dataDir: cfg.zcodeDataDir }),
+    kimicode: createKimiAdapter({ ...scrubbedOpts, kimiBin: cfg.kimiBin, dataDir: cfg.kimiDataDir }),
   };
 
   const deliveryStore = createDeliveryStore({ ttlMs: cfg.idempotencyTtlMs });
@@ -103,28 +97,31 @@ export function createAgentMeshServer(options = {}) {
     assertAllowedKeys(toolDef, args);
 
     const target = assertTargetAllowed(normCaller, args.target);
+    const profile = assertValidProfileName(args.profile, 'profile');
     const adapter = registry[target];
     if (!adapter) {
       throw new Error(`No adapter configured for target "${target}".`);
     }
 
+    const baseArgs = profile !== undefined ? { ...args, profile } : { ...args };
+    const canonicalSid = (rawSid) => (rawSid && typeof adapter.resolveId === 'function' ? adapter.resolveId(rawSid) : rawSid);
     let result;
     if (name === 'agent_list') {
-      result = await adapter.list(args);
+      result = await adapter.list(baseArgs);
     } else if (name === 'agent_read') {
-      const sid = assertValidSessionId(args.session_id);
-      result = await adapter.read({ ...args, session_id: sid });
+      const sid = canonicalSid(assertValidSessionId(args.session_id));
+      result = await adapter.read({ ...baseArgs, session_id: sid });
     } else if (name === 'agent_send') {
-      const sid = args.session_id !== undefined ? assertValidSessionId(args.session_id) : undefined;
+      const sid = args.session_id !== undefined ? canonicalSid(assertValidSessionId(args.session_id)) : undefined;
       const idemKey = assertValidOptionalToken(args.idempotency_key, 'idempotency_key');
       const { taggedPrompt, hop } = checkAndTagHop(args.prompt, normCaller, cfg.maxHops);
       const waitSec = clampInt(args.wait_sec, 0, 0, cfg.maxWaitSec);
 
-      const lockKey = `${target}:${sid || 'create'}`;
+      const lockKey = sid ? `${target}:${sid}` : `${target}:${profile || 'default'}:create`;
       const enqueuedEpoch = sid ? deliveryStore.getInterruptEpoch(lockKey) : null;
-      // Dispatch strictly under lock & idempotency cache with wait_sec=0 so wait never blocks interrupt/steer.
+      const scopeKey = sid ? `send:${target}:${sid}` : `send:${target}:${profile || 'default'}:new`;
       const dispatched = await deliveryStore.executeWithIdempotency({
-        scopeKey: `send:${target}:${sid || 'new'}`,
+        scopeKey,
         idempotencyKey: idemKey,
         lockKey,
         minTtlMs: waitSec > 0 ? cfg.idempotencyTtlMs + waitSec * 1000 : 0,
@@ -133,7 +130,7 @@ export function createAgentMeshServer(options = {}) {
             throw new Error(`agent_send aborted because ${target} session ${sid} was interrupted while queued.`);
           }
           const out = await adapter.send({
-            ...args,
+            ...baseArgs,
             ...(sid ? { session_id: sid } : {}),
             prompt: taggedPrompt,
             wait_sec: 0,
@@ -145,6 +142,7 @@ export function createAgentMeshServer(options = {}) {
       if (waitSec > 0 && dispatched.session_id && dispatched.state !== 'awaiting_approval') {
         try {
           const waited = await adapter.wait({
+            ...(profile !== undefined ? { profile } : {}),
             session_id: dispatched.session_id,
             timeout_sec: waitSec,
             ...(dispatched.turn_id ? { expected_turn_id: dispatched.turn_id } : {}),
@@ -166,7 +164,7 @@ export function createAgentMeshServer(options = {}) {
         result = dispatched;
       }
     } else if (name === 'agent_steer') {
-      const sid = assertValidSessionId(args.session_id);
+      const sid = canonicalSid(assertValidSessionId(args.session_id));
       const idemKey = assertValidOptionalToken(args.idempotency_key, 'idempotency_key');
       const { taggedPrompt, hop } = checkAndTagHop(args.prompt, normCaller, cfg.maxHops);
       const lockKey = `${target}:${sid}`;
@@ -179,22 +177,23 @@ export function createAgentMeshServer(options = {}) {
           if (deliveryStore.getInterruptEpoch(lockKey) !== enqueuedEpoch) {
             throw new Error(`agent_steer aborted because ${target} session ${sid} was interrupted while queued.`);
           }
-          const out = await adapter.steer({ ...args, session_id: sid, prompt: taggedPrompt });
+          const out = await adapter.steer({ ...baseArgs, session_id: sid, prompt: taggedPrompt });
           return { ...out, caller: normCaller, hop };
         },
       });
     } else if (name === 'agent_interrupt') {
-      // Interrupt intentionally bypasses the per-session write queue so emergency stops never block behind sends.
-      const sid = assertValidSessionId(args.session_id);
+      const rawSid = assertValidSessionId(args.session_id);
+      const sid = canonicalSid(rawSid);
       deliveryStore.bumpInterruptEpoch(`${target}:${sid}`);
-      result = await adapter.interrupt({ ...args, session_id: sid });
+      if (sid !== rawSid) deliveryStore.bumpInterruptEpoch(`${target}:${rawSid}`);
+      result = await adapter.interrupt({ ...baseArgs, session_id: sid });
     } else if (name === 'agent_wait') {
-      const sid = assertValidSessionId(args.session_id);
-      result = await adapter.wait({ ...args, session_id: sid });
+      const sid = canonicalSid(assertValidSessionId(args.session_id));
+      result = await adapter.wait({ ...baseArgs, session_id: sid });
     } else if (name === 'agent_answer') {
-      const sid = assertValidSessionId(args.session_id);
+      const sid = canonicalSid(assertValidSessionId(args.session_id));
       if (!args.action) throw new Error('agent_answer requires "action".');
-      let answerArgs = { ...args, session_id: sid };
+      let answerArgs = { ...baseArgs, session_id: sid };
       if (target !== 'claude') {
         const rawText =
           args.action === 'approve'

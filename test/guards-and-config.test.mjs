@@ -8,9 +8,11 @@ import { createDeliveryStore } from '../src/delivery-store.mjs';
 import {
   assertTargetAllowed,
   assertValidOptionalToken,
+  assertValidProfileName,
   assertValidPrompt,
   assertValidSessionId,
   checkAndTagHop,
+  MAX_ARGV_PROMPT_BYTES,
   MAX_PROMPT_BYTES,
   scrubDeep,
 } from '../src/guards.mjs';
@@ -19,6 +21,12 @@ test('guards block self-dispatch, hop loops, flag injection, and oversized promp
   assert.throws(() => assertTargetAllowed('claude', 'claude'), /Blocked self-dispatch/);
   assert.equal(assertTargetAllowed('claude', 'codex'), 'codex');
   assert.equal(assertTargetAllowed('manual', 'agy'), 'agy');
+  assert.equal(assertTargetAllowed('dsh', 'pi'), 'pi');
+  assert.equal(assertTargetAllowed('zcode', 'kimicode'), 'kimicode');
+  assert.throws(() => assertTargetAllowed('dsh', 'dsh'), /Blocked self-dispatch/);
+  assert.throws(() => assertTargetAllowed('pi', 'pi'), /Blocked self-dispatch/);
+  assert.throws(() => assertTargetAllowed('zcode', 'zcode'), /Blocked self-dispatch/);
+  assert.throws(() => assertTargetAllowed('kimicode', 'kimicode'), /Blocked self-dispatch/);
   assert.throws(() => assertTargetAllowed('manual', 'unknown'), /Invalid target/);
 
   const h1 = checkAndTagHop('fix bug', 'claude', 2);
@@ -35,10 +43,21 @@ test('guards block self-dispatch, hop loops, flag injection, and oversized promp
   assert.throws(() => assertValidSessionId('bad\nid'), /Invalid session_id/);
 
   assert.equal(assertValidOptionalToken('gpt-6.3-astra', 'model'), 'gpt-6.3-astra');
+  assert.equal(assertValidOptionalToken('anthropic/claude-sonnet-4', 'model'), 'anthropic/claude-sonnet-4');
   assert.throws(() => assertValidOptionalToken('-evil', 'model'), /Invalid model/);
+  assert.throws(() => assertValidOptionalToken('a/../../x', 'model'), /Invalid model/);
+
+  assert.equal(assertValidProfileName('ultra-jp', 'profile'), 'ultra-jp');
+  assert.throws(() => assertValidProfileName('a/b', 'profile'), /Invalid profile/);
+  assert.throws(() => assertValidProfileName('a..b', 'profile'), /Invalid profile/);
+  assert.throws(() => assertValidProfileName('-bad', 'profile'), /Invalid profile/);
+  assert.throws(() => assertValidProfileName('constructor', 'profile'), /Invalid profile/);
+  assert.throws(() => assertValidProfileName('prototype', 'profile'), /Invalid profile/);
+  assert.throws(() => assertValidProfileName('__proto__', 'profile'), /Invalid profile/);
 
   assert.throws(() => assertValidPrompt('abc\x00def'), /NUL bytes/);
   assert.throws(() => assertValidPrompt('x'.repeat(MAX_PROMPT_BYTES + 1)), /byte cap/);
+  assert.throws(() => assertValidPrompt('x'.repeat(MAX_ARGV_PROMPT_BYTES + 1), 'prompt', { maxBytes: MAX_ARGV_PROMPT_BYTES }), /byte cap/);
 });
 
 test('scrubDeep redacts secrets, configured loopback ports, and claude-only local config paths', () => {
@@ -105,10 +124,45 @@ test('loadConfig merges file, env, and overrides while rejecting non-loopback ws
 
     // Automatic fallback to sibling config.json when neither configPath nor env is set
     const siblingCfg = path.join(dir, 'config.json');
-    fs.writeFileSync(siblingCfg, JSON.stringify({ maxHops: 5, ccdtServer: 'auto-sibling' }), 'utf8');
+    fs.writeFileSync(
+      siblingCfg,
+      JSON.stringify({
+        maxHops: 5,
+        ccdtServer: 'auto-sibling',
+        piProfiles: { work: { bin: '~/bin/pi-work', agentDir: '~/.state/pi-work' } },
+      }),
+      'utf8',
+    );
     const autoLoaded = loadConfig({ defaultConfigPath: siblingCfg, env: {}, home: dir });
     assert.equal(autoLoaded.maxHops, 5);
     assert.equal(autoLoaded.ccdtServer, 'auto-sibling');
+    assert.equal(autoLoaded.piProfiles.work.bin, path.join(dir, 'bin/pi-work'));
+    assert.equal(autoLoaded.piProfiles.work.agentDir, path.join(dir, '.state/pi-work'));
+
+    // Env JSON override and prototype-pollution / path-separator key rejection on piProfiles
+    const envPi = loadConfig({
+      defaultConfigPath: '',
+      env: { AGENT_MESH_CALLER: 'pi', AGENT_MESH_PI_PROFILES: JSON.stringify({ alt: { agentDir: '~/alt-pi' } }) },
+      home: dir,
+    });
+    assert.equal(envPi.caller, 'pi');
+    assert.equal(envPi.piProfiles.alt.agentDir, path.join(dir, 'alt-pi'));
+    assert.throws(
+      () => loadConfig({ defaultConfigPath: '', env: { AGENT_MESH_PI_PROFILES: '{"__proto__":{"bin":"x"}}' }, home: dir }),
+      /Forbidden piProfiles key/,
+    );
+    assert.throws(
+      () => loadConfig({ defaultConfigPath: '', overrides: { piProfiles: { 'bad/key': { bin: 'pi' } } }, env: {}, home: dir }),
+      /Invalid piProfiles key/,
+    );
+    assert.throws(
+      () => loadConfig({ defaultConfigPath: '', overrides: { dshHeadlessProfile: '--evil' }, env: {}, home: dir }),
+      /Invalid dshHeadlessProfile/,
+    );
+    assert.throws(
+      () => loadConfig({ defaultConfigPath: '', overrides: { dshHeadlessProfile: 'a/../../x' }, env: {}, home: dir }),
+      /Invalid dshHeadlessProfile/,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

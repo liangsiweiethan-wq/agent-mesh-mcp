@@ -22,6 +22,10 @@ export function parseArgs(argv) {
     codexSockPath: undefined,
     codexBin: undefined,
     agyBin: undefined,
+    dshBin: undefined,
+    piBin: undefined,
+    zcodeBin: undefined,
+    kimiBin: undefined,
     maxHops: undefined,
     showVersion: false,
     showHelp: false,
@@ -39,6 +43,10 @@ export function parseArgs(argv) {
     else if (a === '--codex-sock') opts.codexSockPath = requireArgValue(argv, ++i, '--codex-sock');
     else if (a === '--codex-bin') opts.codexBin = requireArgValue(argv, ++i, '--codex-bin');
     else if (a === '--agy-bin') opts.agyBin = requireArgValue(argv, ++i, '--agy-bin');
+    else if (a === '--dsh-bin') opts.dshBin = requireArgValue(argv, ++i, '--dsh-bin');
+    else if (a === '--pi-bin') opts.piBin = requireArgValue(argv, ++i, '--pi-bin');
+    else if (a === '--zcode-bin') opts.zcodeBin = requireArgValue(argv, ++i, '--zcode-bin');
+    else if (a === '--kimi-bin') opts.kimiBin = requireArgValue(argv, ++i, '--kimi-bin');
     else if (a === '--max-hops') opts.maxHops = Number(requireArgValue(argv, ++i, '--max-hops'));
     else throw new Error(`Unknown option: ${a}`);
   }
@@ -46,13 +54,13 @@ export function parseArgs(argv) {
 }
 
 const HELP_TEXT = `agent-mesh-mcp v${PACKAGE_VERSION}
-Zero-dependency 3-way local MCP bridge for Claude Code (ccdt), Codex Desktop, and Antigravity.
+Zero-dependency 7-way local MCP bridge for Claude Code (ccdt), Codex Desktop, Antigravity, DSH, Pi, ZCode, and Kimi Code.
 
 Usage:
   agent-mesh-mcp [options]
 
 Options:
-  --caller <claude|codex|agy|manual>  Identify the calling host to block self-dispatch
+  --caller <claude|codex|agy|dsh|pi|zcode|kimicode|manual>  Identify the calling host to block self-dispatch
   --config <path>                     Path to optional config.json
   --ccdt-server <name>                Optional ccdt --server profile name
   --ccdt-bin <path>                   Path or command name for ccdt CLI
@@ -60,6 +68,10 @@ Options:
   --codex-sock <path>                 Fallback Unix domain socket for codex app-server
   --codex-bin <path>                  Path to codex binary
   --agy-bin <path>                    Path or command name for agy CLI
+  --dsh-bin <path>                    Path or command name for dsh CLI
+  --pi-bin <path>                     Path or command name for pi CLI
+  --zcode-bin <path>                  Path to zcode binary or zcode.cjs entrypoint
+  --kimi-bin <path>                   Path or command name for kimi CLI
   --max-hops <1..5>                   Max cross-agent relay hops (default: 2)
   -v, --version                       Print version
   -h, --help                          Show this help

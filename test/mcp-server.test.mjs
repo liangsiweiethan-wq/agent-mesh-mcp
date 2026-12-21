@@ -39,7 +39,8 @@ test('MCP server enforces caller schema, unknown arg rejection, idempotency, and
 
   const listResp = await server.handleRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.equal(listResp.result.tools.length, 7);
-  assert.deepEqual(listResp.result.tools[0].inputSchema.properties.target.enum, ['codex', 'agy']);
+  assert.deepEqual(listResp.result.tools[0].inputSchema.properties.target.enum, ['codex', 'agy', 'dsh', 'pi', 'zcode', 'kimicode']);
+  assert.equal(listResp.result.tools[0].inputSchema.properties.profile.type, 'string');
 
   // Unknown argument rejected
   const badArgResp = await server.handleRequest({
@@ -89,6 +90,16 @@ test('MCP server enforces caller schema, unknown arg rejection, idempotency, and
   const d2 = JSON.parse(s2.result.content[0].text);
   assert.equal(d1.delivery_id, d2.delivery_id);
   assert.equal(d2.deduplicated, true);
+
+  // Invalid profile flag rejected before reaching adapter
+  const badProf = await server.handleRequest({
+    jsonrpc: '2.0',
+    id: 8,
+    method: 'tools/call',
+    params: { name: 'agent_list', arguments: { target: 'codex', profile: '--evil' } },
+  });
+  assert.equal(badProf.result.isError, true);
+  assert.match(badProf.result.content[0].text, /Invalid profile/);
 
   server.disposeAdapters();
   assert.equal(disposed, true);

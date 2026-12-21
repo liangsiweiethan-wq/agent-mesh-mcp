@@ -4,14 +4,17 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export const VALID_TARGETS = Object.freeze(['claude', 'codex', 'agy']);
-export const VALID_CALLERS = Object.freeze(['claude', 'codex', 'agy', 'manual']);
+export const VALID_TARGETS = Object.freeze(['claude', 'codex', 'agy', 'dsh', 'pi', 'zcode', 'kimicode']);
+export const VALID_CALLERS = Object.freeze(['claude', 'codex', 'agy', 'dsh', 'pi', 'zcode', 'kimicode', 'manual']);
 export const MAX_PROMPT_BYTES = 128 * 1024;
+export const MAX_ARGV_PROMPT_BYTES = 64 * 1024;
 
 const HOP_RE = /\[agent-mesh\s+caller=[a-z]+\s+hop=(\d+)\]/gi;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,159}$/;
 const SAFE_CLI_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,159}$/;
+const SAFE_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const FORBIDDEN_PROFILE_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
 
 // Dynamically built secret patterns so static privacy scanners never flag this file itself.
 const BASE_SENSITIVE_PATTERNS = [
@@ -106,21 +109,34 @@ export function assertValidOptionalToken(raw, fieldName) {
   }
   const tok = raw.trim();
   if (!tok) return undefined;
-  if (CONTROL_CHARS_RE.test(tok) || !SAFE_CLI_TOKEN_RE.test(tok)) {
-    throw new Error(`Invalid ${fieldName}: contains forbidden characters or leading dash.`);
+  if (CONTROL_CHARS_RE.test(tok) || tok.includes('..') || !SAFE_CLI_TOKEN_RE.test(tok)) {
+    throw new Error(`Invalid ${fieldName}: contains forbidden characters, traversal, or leading dash.`);
   }
   return tok;
 }
 
-export function assertValidPrompt(raw, fieldName = 'prompt') {
+export function assertValidProfileName(raw, fieldName) {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error(`${fieldName} must be a string.`);
+  }
+  const tok = raw.trim();
+  if (!tok) return undefined;
+  if (CONTROL_CHARS_RE.test(tok) || tok.includes('..') || FORBIDDEN_PROFILE_NAMES.has(tok) || !SAFE_PROFILE_RE.test(tok)) {
+    throw new Error(`Invalid ${fieldName}: must match [A-Za-z0-9][A-Za-z0-9._-]* without traversal or reserved names.`);
+  }
+  return tok;
+}
+
+export function assertValidPrompt(raw, fieldName = 'prompt', { maxBytes = MAX_PROMPT_BYTES } = {}) {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw new Error(`${fieldName} must be a non-empty string.`);
   }
   if (raw.includes('\x00')) {
     throw new Error(`${fieldName} must not contain NUL bytes.`);
   }
-  if (Buffer.byteLength(raw, 'utf8') > MAX_PROMPT_BYTES) {
-    throw new Error(`${fieldName} exceeds ${MAX_PROMPT_BYTES} byte cap; pass file paths instead of inlining large content.`);
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    throw new Error(`${fieldName} exceeds ${maxBytes} byte cap; pass file paths instead of inlining large content.`);
   }
   return raw;
 }
