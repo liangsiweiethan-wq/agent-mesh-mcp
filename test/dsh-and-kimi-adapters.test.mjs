@@ -112,14 +112,19 @@ test('DSH adapter lists/reads SQLite, sends via stdin "-", enforces live lock fa
     assert.equal(steered.mode, 'dsh_cancel_and_resume');
     assert.ok(spawns[1].child.signals.includes('SIGTERM'));
 
-    // Real 0-byte DSH session.lock held open by an external process fails closed; stale 0-byte lock after exit is idle
+    // Real 0-byte DSH session.lock held open/flocked by an external process fails closed; stale 0-byte lock after exit is idle
     const lockPath = path.join(dshDir, 'sessions', 'encoded-proj', '11111111-1111-4111-8111-111111111111', 'session.lock');
     fs.writeFileSync(lockPath, '', 'utf8');
-    const holder = spawn(
-      process.execPath,
-      ['-e', 'const fs=require("fs"); fs.openSync(process.argv[1],"r"); process.stdout.write("ready\\n"); setInterval(()=>{},1000);', lockPath],
-      { stdio: ['ignore', 'pipe', 'ignore'] },
-    );
+    const holder =
+      process.platform === 'linux'
+        ? spawn('flock', ['-F', lockPath, process.execPath, '-e', 'process.stdout.write("ready\\n"); setInterval(()=>{},1000);'], {
+            stdio: ['ignore', 'pipe', 'ignore'],
+          })
+        : spawn(
+            process.execPath,
+            ['-e', 'const fs=require("fs"); fs.openSync(process.argv[1],"r"); process.stdout.write("ready\\n"); setInterval(()=>{},1000);', lockPath],
+            { stdio: ['ignore', 'pipe', 'ignore'] },
+          );
     try {
       await new Promise((resolve, reject) => {
         holder.once('error', reject);
