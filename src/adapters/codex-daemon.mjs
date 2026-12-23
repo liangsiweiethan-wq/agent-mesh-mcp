@@ -14,6 +14,20 @@ export { withCodexRpcSession };
 
 const BUNDLED_CODEX_BIN = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
 
+const WRITER_CONFLICT_RE = /already has an active writer|thread-store conflict/i;
+
+function enrichCodexWriterConflictError(err, { sessionId, endpoint }) {
+  const msg = String(err?.message || err || '');
+  if (!WRITER_CONFLICT_RE.test(msg)) return err;
+  const wrapped = new Error(
+    `Codex thread ${sessionId || '(unknown)'} is locked by another local Codex app-server (${msg}). ` +
+      `Codex Desktop is likely running detached from ${endpoint} (e.g. after an auto-update or Dock launch without CODEX_APP_SERVER_WS_URL). ` +
+      `Run "codex-desktop-shared --restart-all" (or relaunch via your shared launcher) so Codex Desktop re-attaches, then retry.`,
+  );
+  if (err?.rpcCode !== undefined) wrapped.rpcCode = err.rpcCode;
+  return wrapped;
+}
+
 export function resolveCodexBin(explicitBin) {
   if (explicitBin && fs.existsSync(explicitBin)) return explicitBin;
   if (fs.existsSync(BUNDLED_CODEX_BIN)) return BUNDLED_CODEX_BIN;
@@ -93,35 +107,40 @@ export function createCodexDaemonAdapter({
       const cleanModel = assertValidOptionalToken(model, 'model');
       const cleanEffort = assertValidOptionalToken(effort, 'effort');
 
-      const dispatch = await rpc(async ({ request }) => {
-        let threadId = sid;
-        if (!threadId) {
-          const started = await request('thread/start', {
+      let dispatch;
+      try {
+        dispatch = await rpc(async ({ request }) => {
+          let threadId = sid;
+          if (!threadId) {
+            const started = await request('thread/start', {
+              ...(cwd && typeof cwd === 'string' ? { cwd: path.resolve(cwd) } : {}),
+              ...(cleanModel ? { model: cleanModel } : {}),
+            });
+            threadId = started?.thread?.id || started?.threadId;
+            if (!threadId) throw new Error('Codex thread/start returned no thread id.');
+          } else {
+            const current = await request('thread/read', { threadId, includeTurns: false });
+            if (current?.thread?.status?.type === 'notLoaded') {
+              await request('thread/resume', { threadId });
+            }
+          }
+          const turnRes = await request('turn/start', {
+            threadId,
+            input: [{ type: 'text', text: cleanPrompt }],
             ...(cwd && typeof cwd === 'string' ? { cwd: path.resolve(cwd) } : {}),
             ...(cleanModel ? { model: cleanModel } : {}),
+            ...(cleanEffort ? { effort: cleanEffort } : {}),
           });
-          threadId = started?.thread?.id || started?.threadId;
-          if (!threadId) throw new Error('Codex thread/start returned no thread id.');
-        } else {
-          const current = await request('thread/read', { threadId, includeTurns: false });
-          if (current?.thread?.status?.type === 'notLoaded') {
-            await request('thread/resume', { threadId });
-          }
-        }
-        const turnRes = await request('turn/start', {
-          threadId,
-          input: [{ type: 'text', text: cleanPrompt }],
-          ...(cwd && typeof cwd === 'string' ? { cwd: path.resolve(cwd) } : {}),
-          ...(cleanModel ? { model: cleanModel } : {}),
-          ...(cleanEffort ? { effort: cleanEffort } : {}),
+          return {
+            target: 'codex',
+            session_id: threadId,
+            turn_id: turnRes?.turn?.id || null,
+            state: turnRes?.turn?.status || 'inProgress',
+          };
         });
-        return {
-          target: 'codex',
-          session_id: threadId,
-          turn_id: turnRes?.turn?.id || null,
-          state: turnRes?.turn?.status || 'inProgress',
-        };
-      });
+      } catch (err) {
+        throw enrichCodexWriterConflictError(err, { sessionId: sid, endpoint: wsUrl || sockPath });
+      }
 
       const waitSec = clampInt(wait_sec, 0, 0, maxWaitSec);
       if (waitSec > 0 && dispatch.session_id) {
@@ -139,52 +158,56 @@ export function createCodexDaemonAdapter({
       const cleanPrompt = assertValidPrompt(prompt);
       const explicitTurnId = assertValidOptionalToken(turn_id, 'turn_id');
 
-      return await rpc(async ({ request }) => {
-        const readRes = await request('thread/read', { threadId: sid, includeTurns: false });
-        const thread = readRes?.thread || readRes;
-        if (thread?.status?.type === 'notLoaded') {
-          await request('thread/resume', { threadId: sid });
-        }
-        let activeId = explicitTurnId || null;
-        if (!activeId) {
-          const recent = await fetchRecentTurns(request, sid, { limit: 3, itemsView: 'notLoaded' });
-          const active = [...recent].reverse().find((t) => t?.status === 'inProgress');
-          activeId = active?.id || null;
-        }
+      try {
+        return await rpc(async ({ request }) => {
+          const readRes = await request('thread/read', { threadId: sid, includeTurns: false });
+          const thread = readRes?.thread || readRes;
+          if (thread?.status?.type === 'notLoaded') {
+            await request('thread/resume', { threadId: sid });
+          }
+          let activeId = explicitTurnId || null;
+          if (!activeId) {
+            const recent = await fetchRecentTurns(request, sid, { limit: 3, itemsView: 'notLoaded' });
+            const active = [...recent].reverse().find((t) => t?.status === 'inProgress');
+            activeId = active?.id || null;
+          }
 
-        if (activeId) {
-          const steerRes = await request('turn/steer', {
+          if (activeId) {
+            const steerRes = await request('turn/steer', {
+              threadId: sid,
+              expectedTurnId: activeId,
+              input: [{ type: 'text', text: cleanPrompt }],
+            });
+            return {
+              target: 'codex',
+              session_id: sid,
+              turn_id: steerRes?.turnId || activeId,
+              mode: 'turn_steer',
+              ok: true,
+            };
+          }
+
+          if (thread?.status?.type === 'active') {
+            throw new Error(
+              `Codex thread ${sid} is active, but no inProgress turn_id was found in recent turns; refusing to start a concurrent turn.`,
+            );
+          }
+
+          const startRes = await request('turn/start', {
             threadId: sid,
-            expectedTurnId: activeId,
             input: [{ type: 'text', text: cleanPrompt }],
           });
           return {
             target: 'codex',
             session_id: sid,
-            turn_id: steerRes?.turnId || activeId,
-            mode: 'turn_steer',
+            turn_id: startRes?.turn?.id || null,
+            mode: 'turn_start_idle',
             ok: true,
           };
-        }
-
-        if (thread?.status?.type === 'active') {
-          throw new Error(
-            `Codex thread ${sid} is active, but no inProgress turn_id was found in recent turns; refusing to start a concurrent turn.`,
-          );
-        }
-
-        const startRes = await request('turn/start', {
-          threadId: sid,
-          input: [{ type: 'text', text: cleanPrompt }],
         });
-        return {
-          target: 'codex',
-          session_id: sid,
-          turn_id: startRes?.turn?.id || null,
-          mode: 'turn_start_idle',
-          ok: true,
-        };
-      });
+      } catch (err) {
+        throw enrichCodexWriterConflictError(err, { sessionId: sid, endpoint: wsUrl || sockPath });
+      }
     },
 
     async interrupt({ session_id, turn_id } = {}) {

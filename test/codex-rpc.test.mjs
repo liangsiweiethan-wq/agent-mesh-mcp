@@ -225,3 +225,40 @@ test('fetchRecentTurns unwraps interrupted empty turn items and extractTurnsSumm
   assert.equal(summary.recent_turns[0].items[0].type, 'userMessage');
   assert.equal(summary.recent_turns[0].items[summary.recent_turns[0].items.length - 1].command, 'step-9');
 });
+
+test('codex daemon enriches thread-store writer conflict errors with re-attach guidance', async () => {
+  const adapter = createCodexDaemonAdapter({
+    wsUrl: 'ws://127.0.0.1:4591',
+    rpcSessionImpl: async (_opts, fn) =>
+      fn({
+        request: async (method) => {
+          if (method === 'thread/read') {
+            return { thread: { id: 'th-locked', status: { type: 'notLoaded' } } };
+          }
+          if (method === 'thread/resume') {
+            const err = new Error('thread-store conflict: thread th-locked already has an active writer');
+            err.rpcCode = -32603;
+            throw err;
+          }
+          return {};
+        },
+      }),
+  });
+
+  await assert.rejects(
+    () => adapter.send({ session_id: 'th-locked', prompt: 'hello' }),
+    (err) =>
+      err.rpcCode === -32603 &&
+      /locked by another local Codex app-server/.test(err.message) &&
+      /already has an active writer/.test(err.message) &&
+      /codex-desktop-shared --restart-all/.test(err.message),
+  );
+
+  await assert.rejects(
+    () => adapter.steer({ session_id: 'th-locked', prompt: 'steer' }),
+    (err) =>
+      err.rpcCode === -32603 &&
+      /ws:\/\/127\.0\.0\.1:4591/.test(err.message) &&
+      /CODEX_APP_SERVER_WS_URL/.test(err.message),
+  );
+});
